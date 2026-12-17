@@ -330,7 +330,7 @@ select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .welcome-sub { color: var(--muted); font-size: 15px; max-width: 54ch; margin: 8px auto 28px; }
 .suggestions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; text-align: left; }
 .suggestion {
-  display: flex; flex-direction: column; align-items: flex-start; gap: 3px; padding: 13px 15px; text-align: left;
+  display: flex; flex-direction: column; align-items: flex-start; gap: 3px; padding: 12px 14px; text-align: left; min-width: 0;
   border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--elevated);
   box-shadow: var(--shadow-sm); transition: border-color 0.15s, background 0.15s, transform 0.15s;
 }
@@ -355,7 +355,12 @@ select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .msg-main { flex: 1; min-width: 0; }
 .msg-head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
 .msg-name { font-size: 13.5px; font-weight: 600; }
-.msg-meta { font-size: 12px; color: var(--faint); font-family: var(--mono); }
+.msg-meta {
+  font-size: 11px; color: var(--muted); font-family: var(--mono);
+  padding: 1px 7px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
+}
+.msg-meta:empty { display: none; }
 
 .answer { font-size: 15px; line-height: 1.7; color: var(--text); word-wrap: break-word; }
 .answer > * + * { margin-top: 0.75em; }
@@ -390,7 +395,15 @@ select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 }
 @keyframes blink { 50% { opacity: 0; } }
 
-.thinking { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 13.5px; padding: 4px 0; }
+.thinking { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 13.5px; padding: 4px 0; min-width: 0; }
+.dots { flex: 0 0 auto; }
+.thinking-text {
+  flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  background: linear-gradient(90deg, var(--muted) 0%, var(--muted) 40%, var(--text) 50%, var(--muted) 60%, var(--muted) 100%);
+  background-size: 250% 100%; -webkit-background-clip: text; background-clip: text; color: transparent;
+  animation: shimmer 2.2s linear infinite;
+}
+@keyframes shimmer { from { background-position: 100% 0; } to { background-position: -150% 0; } }
 .dots { display: inline-flex; gap: 4px; }
 .dots span { width: 6px; height: 6px; border-radius: 50%; background: var(--faint); animation: pop 1.2s infinite ease-in-out; }
 .dots span:nth-child(2) { animation-delay: 0.15s; }
@@ -404,7 +417,12 @@ select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 }
 .callout.note { background: var(--surface-2); color: var(--muted); }
 
-.msg-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 12px; }
+.msg-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 12px; min-height: 28px; }
+@media (hover: hover) and (pointer: fine) {
+  .msg-foot .act-btn { opacity: 0; transition: opacity 0.15s, background 0.15s, color 0.15s; }
+  .msg.assistant:hover .act-btn, .msg-foot .act-btn:focus-visible { opacity: 1; }
+  .msg.assistant:last-child .act-btn { opacity: 1; }
+}
 .cite {
   display: inline-flex; align-items: center; gap: 6px; max-width: 240px;
   padding: 4px 10px 4px 8px; border-radius: 999px; font-size: 12px; color: var(--text-2);
@@ -562,12 +580,27 @@ kbd {
   .kbd-hint, .model-chip { display: none !important; }
   .welcome-title { font-size: 22px; }
   .welcome-sub { font-size: 14px; }
-  .suggestions { grid-template-columns: minmax(0, 1fr); }
+  .welcome { padding-top: 8px; }
   .msg { gap: 10px; }
   .avatar { width: 26px; height: 26px; }
   .answer { font-size: 14.5px; }
   .toasts { left: 16px; right: 16px; align-items: stretch; }
 }
+
+/* Small phones: stack suggestions */
+@media (max-width: 600px) {
+  .suggestions { grid-template-columns: minmax(0, 1fr); }
+  .suggestion:nth-child(n + 3) { display: none; }
+}
+/* Short windows: compact welcome so suggestions never hide behind the composer */
+@media (max-height: 720px) {
+  .welcome-logo { width: 40px; height: 40px; border-radius: 11px; margin-bottom: 10px; }
+  .welcome-title { font-size: 21px; }
+  .welcome-sub { margin: 6px auto 16px; font-size: 14px; }
+  .suggestion { padding: 10px 12px; }
+  .thread-inner { padding-top: 16px; }
+}
+@media (max-width: 1000px) { .kbd-hint { display: none !important; } }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }

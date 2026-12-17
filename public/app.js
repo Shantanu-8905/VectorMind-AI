@@ -286,6 +286,7 @@ async function release(ids) {
       if (links) links.material.opacity = (1 - t) * 0.45;
     });
   }
+  if (busy) return; // a newer question already owns the map
   clearLinks();
   setHi([]);
   setVizStatus();
@@ -329,10 +330,10 @@ resize();
 const clock = new THREE.Clock();
 (function animate() {
   requestAnimationFrame(animate);
-  if (!el.canvas.clientWidth) return; // panel hidden — skip rendering
   now = clock.getElapsedTime() * 1000;
+  stepTweens(); // always advance, so animations never stall while the panel is hidden
+  if (!el.canvas.clientWidth) return; // panel hidden — skip rendering
   for (const m of allMats) m.uniforms.uTime.value = now / 1000;
-  stepTweens();
   controls.autoRotate = !busy && highlighted.size === 0;
   controls.update();
   updateHover();
@@ -593,12 +594,12 @@ function addAssistant(model) {
   m.innerHTML = `<div class="avatar" aria-hidden="true">${AVATAR}</div>
     <div class="msg-main">
       <div class="msg-head"><span class="msg-name">VectorMind</span><span class="msg-meta"></span></div>
-      <div class="answer"><div class="thinking"><span class="dots"><span></span><span></span><span></span></span><span>Searching the knowledge base…</span></div></div>
+      <div class="answer"><div class="thinking"><span class="dots"><span></span><span></span><span></span></span><span class="thinking-text">Searching the knowledge base…</span></div></div>
       <div class="msg-extra"></div>
     </div>`;
   m.querySelector(".msg-meta").textContent = model;
   el.chat.appendChild(m); scrollToEnd();
-  return { root: m, answer: m.querySelector(".answer"), extra: m.querySelector(".msg-extra"), thinkingText: m.querySelector(".thinking span:last-child") };
+  return { root: m, answer: m.querySelector(".answer"), extra: m.querySelector(".msg-extra"), thinkingText: m.querySelector(".thinking-text") };
 }
 
 // Light up the given chunks in the embedding map (passage text is never shown).
@@ -624,8 +625,10 @@ function finalizeAssistant(msg, answer, context, { stopped = false, error = null
 
   const foot = document.createElement("div"); foot.className = "msg-foot";
   // One chip per source document; clicking lights up that document's chunks.
+  // Only list files the answer actually cites, so "not found" answers carry no sources.
+  const cited = new Set([...msg.answer.querySelectorAll(".ref")].map((r) => Number(r.dataset.n) - 1));
   const bySource = new Map();
-  (context || []).forEach((c) => bySource.set(c.source, [...(bySource.get(c.source) || []), c.id]));
+  (context || []).forEach((c, i) => { if (cited.has(i)) bySource.set(c.source, [...(bySource.get(c.source) || []), c.id]); });
   if (bySource.size) {
     const label = document.createElement("span"); label.className = "foot-label"; label.textContent = "Sources";
     foot.appendChild(label);
@@ -720,12 +723,10 @@ async function ask(text) {
         if (ev[1] === "meta") {
           context = payload.context || [];
           matchedIds = payload.ids || [];
-          if (useKb) msg.thinkingText.textContent = context.length ? `Found ${context.length} relevant passage${context.length === 1 ? "" : "s"}…` : "No matching passages, answering generally…";
-          cinematic = (async () => {
-            if (useKb) { await scanWave(); await focus(matchedIds); }
-            revealReady = true;
-            if (answer) paint();
-          })();
+          if (useKb) msg.thinkingText.textContent = context.length ? `Reading ${new Set(context.map((c) => c.source)).size} source${new Set(context.map((c) => c.source)).size === 1 ? "" : "s"}…` : "Nothing relevant found, answering generally…";
+          // The map animation runs alongside the answer; it never delays the text.
+          revealReady = true;
+          if (useKb && inspectorIsOpen()) cinematic = scanWave().then(() => focus(matchedIds)).catch(() => {});
         } else if (ev[1] === "token") {
           answer += payload.text;
           schedulePaint();
@@ -734,7 +735,6 @@ async function ask(text) {
         }
       }
     }
-    if (cinematic) await cinematic;
   } catch (e) {
     if (e.name === "AbortError") stopped = true;
     else error = e.message || String(e);
@@ -744,10 +744,10 @@ async function ask(text) {
     finalizeAssistant(msg, answer, context, { stopped, error });
     if (answer && !error) history.push({ role: "user", content: text }, { role: "assistant", content: answer });
     controller = null;
-    if (cinematic) await cinematic.catch(() => {});
-    await release(matchedIds);
     setBusy(false);
     el.query.focus();
+    if (cinematic) await cinematic;
+    await release(matchedIds);
   }
 }
 

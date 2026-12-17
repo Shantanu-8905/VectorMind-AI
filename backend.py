@@ -16,9 +16,10 @@ Environment variables (set at least one LLM key):
     GROQ_API_KEY                         Groq chat models
     HF_TOKEN                             optional — MiniLM embeddings via Hugging Face;
                                          takes precedence over OpenAI embeddings
-    KV_REST_API_URL / KV_REST_API_TOKEN  optional — Upstash Redis for persistent
-      (or UPSTASH_REDIS_REST_URL/_TOKEN)  uploads; without it uploads live only in
-                                         memory and vanish on cold start
+    KV_REST_API_URL / KV_REST_API_TOKEN  optional — persistent uploads via Upstash REST
+      (or UPSTASH_REDIS_REST_URL/_TOKEN)
+    REDIS_URL                            optional — or any redis:// server (Redis Cloud);
+                                         without either, uploads are disabled on Vercel
     OPENAI_MODELS / GROQ_MODELS          optional, comma-separated model ids
     MAX_CHUNKS                           optional cap on stored chunks (default 2000)
 
@@ -112,8 +113,11 @@ OPENAI_EMBED_MODEL = "text-embedding-3-small"
 # HF MiniLM wins when both are configured, since the bundled seed vectors are MiniLM.
 EMBED_PROVIDER = "hf" if HF_TOKEN else ("openai" if "openai" in PROVIDERS else "")
 
-REDIS_URL = os.environ.get("KV_REST_API_URL") or os.environ.get("UPSTASH_REDIS_REST_URL", "")
+# Upstash REST (KV_REST_API_*) or any standard Redis via a redis:// URL
+# (e.g. Vercel's "Redis" / Redis Cloud integration sets REDIS_URL).
+REDIS_REST_URL = os.environ.get("KV_REST_API_URL") or os.environ.get("UPSTASH_REDIS_REST_URL", "")
 REDIS_TOKEN = os.environ.get("KV_REST_API_TOKEN") or os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
+REDIS_TCP_URL = os.environ.get("REDIS_URL") or os.environ.get("KV_URL", "")
 # Namespaced by embedding provider: vectors from different models aren't comparable.
 REDIS_KEY = f"vectormind:chunks:{EMBED_PROVIDER or 'none'}"
 
@@ -163,10 +167,15 @@ REDIS_VER_KEY = f"{REDIS_KEY}:ver"
 REDIS_BATCH = 100  # rows per RPUSH / LRANGE page; ~2.3 KB each keeps requests well under 1 MB
 
 
+_redis_client = None
+
+
 def _redis(*commands: list) -> list:
-    """Run commands through the Upstash REST pipeline endpoint."""
+    """Run commands as one pipeline; raises RuntimeError on any command failure."""
+    if not (REDIS_REST_URL and REDIS_TOKEN):
+        return _redis_tcp(commands)
     res = requests.post(
-        f"{REDIS_URL}/pipeline",
+        f"{REDIS_REST_URL}/pipeline",
         headers={"Authorization": f"Bearer {REDIS_TOKEN}"},
         json=list(commands),
         timeout=15,
@@ -177,6 +186,23 @@ def _redis(*commands: list) -> list:
     if errors:
         raise RuntimeError(f"Redis error: {errors[0]}")
     return [r.get("result") for r in res.json()]
+
+
+def _redis_tcp(commands: tuple[list, ...]) -> list:
+    global _redis_client
+    import redis  # only needed for redis:// URLs
+
+    try:
+        if _redis_client is None:
+            _redis_client = redis.Redis.from_url(
+                REDIS_TCP_URL, decode_responses=True, socket_timeout=15, socket_connect_timeout=10
+            )
+        pipe = _redis_client.pipeline(transaction=False)
+        for cmd in commands:
+            pipe.execute_command(*cmd)
+        return pipe.execute()
+    except redis.RedisError as exc:
+        raise RuntimeError(f"Redis error: {exc}") from exc
 
 
 def _encode_row(text: str, vector: np.ndarray) -> str:
@@ -199,7 +225,7 @@ class VectorStore:
             if EMBED_PROVIDER == "hf"
             else None
         )
-        self.persistent = bool(REDIS_URL and REDIS_TOKEN)
+        self.persistent = bool((REDIS_REST_URL and REDIS_TOKEN) or REDIS_TCP_URL)
         # Uploaded chunks, cached in-process. With Redis we re-sync whenever the
         # version counter moves (any instance's add bumps it, even when eviction
         # keeps the list length unchanged).

@@ -1,6 +1,13 @@
 # Ollama VectorChat 🧠💬
 An intelligent, document-aware chatbot that blends **FAISS vector search**, **token-based chunking**, and **multi-model LLMs (LLaMA, Mistral, Gemma)** via **Ollama** — all wrapped in a clean, responsive **Streamlit UI**.
 
+> **Cloud edition (Vercel):** FastAPI + OpenAI/Groq with private per-browser
+> knowledge bases, document management, privacy guardrails and three answer
+> modes. See [setup_run.md](setup_run.md) to deploy and run,
+> [AGENT.md](AGENT.md) for architecture and the changelog, and
+> [SECURITY.md](SECURITY.md) for the security model. The sections below
+> describe the original offline Streamlit version.
+
 ## ✨ Features
 - **Multi-Model Support**: Choose between LLaMA, Mistral, and Gemma.  
 - **Document Ingestion**: Upload PDFs or text files for contextual Q&A.  
@@ -35,7 +42,7 @@ Select your preferred LLM model (auto-detect installed models)
 
 Ask contextual questions — top-k results retrieved via FAISS
 
-Toggle Safe Prompt Mode if document context isn’t needed
+Pick an answer mode: Knowledge base (documents only), Knowledge base + AI (detailed, documents plus AI reasoning) or General AI
 
 ## 📌 Why this Project?
 This project demonstrates real-world RAG (Retrieval Augmented Generation) architecture with:

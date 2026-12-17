@@ -1,0 +1,7 @@
+Job Role: Senior Data Platform Engineer
+Company: Acme Analytics. Location: Pune, India (hybrid, 3 days in office).
+Job Description: You will design and operate the batch and streaming data platform that powers our analytics products.
+Key Responsibilities: Build data pipelines with Apache Spark and Kafka. Own the Airflow orchestration layer. Model data in Snowflake. Partner with analysts to define data contracts. Mentor two junior engineers.
+Requirements: 5+ years of data engineering experience. Strong Python and SQL. Production experience with Spark and Kafka. Experience with Snowflake or BigQuery. Familiarity with Terraform and AWS.
+Nice to have: dbt, Great Expectations, experience in fintech.
+Compensation: 30-38 LPA plus annual bonus.

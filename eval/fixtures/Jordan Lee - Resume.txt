@@ -1,0 +1,7 @@
+JORDAN LEE - Frontend Engineer
+Email: jordan.lee@example.com | Phone: +91 90000 12345 | linkedin.com/in/example-jordan-lee | https://github.com/example-jordan-lee | Portfolio: jordan-lee-example.dev
+Address: Flat 402, Example Residency, Sample Road, Pune 411045
+Summary: 4 years building React and TypeScript web apps.
+Experience: Built design systems in Storybook, improved Lighthouse scores, led migration from Webpack to Vite.
+Skills: React, TypeScript, Next.js, CSS, Jest, Playwright, Figma.
+Education: B.Tech Computer Science, 2020.

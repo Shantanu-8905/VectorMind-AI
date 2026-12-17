@@ -17,8 +17,9 @@ const el = {
   canvas: $("#scene"), tooltip: $("#tooltip"), vizStatus: $("#viz-status"),
   thread: $("#thread"), chat: $("#chat"), welcome: $("#welcome"), title: $("#thread-title"),
   form: $("#ask-form"), query: $("#query"), send: $("#send"),
-  model: $("#model-select"), modelChip: $("#model-chip"), useKb: $("#use-kb"), modeChip: $("#mode-chip"),
+  model: $("#model-select"), modelChip: $("#model-chip"), modeChip: $("#mode-chip"),
   fileInput: $("#file-input"), dropzone: $("#dropzone"), docList: $("#doc-list"), chunks: $("#stat-chunks"),
+  clearDocs: $("#clear-docs"), kbNote: $("#kb-note"), chatList: $("#chat-list"), recent: $("#recent-section"),
   status: $("#status"), statusTitle: $("#status-title"), statusSub: $("#status-sub"),
   toasts: $("#toasts"), scrim: $("#scrim"),
 };
@@ -43,6 +44,7 @@ let controller = null;        // AbortController for the in-flight answer
 let uploadsEnabled = true;
 let activeCite = null;
 let history = [];             // [{role, content}] sent with each question for follow-ups
+let conv = null;              // the saved conversation being shown: {id, title, ts, turns}
 
 // ===========================================================================
 // Theme
@@ -271,7 +273,9 @@ async function focus(ids) {
     }
   });
 }
+let hiEpoch = 0; // bumped when the user highlights something, so a pending release won't undo it
 async function release(ids) {
+  const epoch = hiEpoch;
   const idxs = ids.map((id) => idToIndex.get(id)).filter((i) => i !== undefined);
   if (idxs.length) {
     const starts = idxs.map((i) => ({ ...nodes[i].cur }));
@@ -286,7 +290,7 @@ async function release(ids) {
       if (links) links.material.opacity = (1 - t) * 0.45;
     });
   }
-  if (busy) return; // a newer question already owns the map
+  if (busy || epoch !== hiEpoch) return; // a newer question or a user click owns the map now
   clearLinks();
   setHi([]);
   setVizStatus();
@@ -411,6 +415,7 @@ async function refreshHealth() {
     else setStatus("ok", "All systems operational", h.persistent ? "Persistent knowledge base" : "Session-only storage");
     setUploadsEnabled(!!h.uploads_enabled);
     el.chunks.textContent = `${h.chunks} chunks`;
+    el.kbNote.hidden = !h.samples;
 
     const prev = el.model.value;
     const preferred = store.get("vm-model");
@@ -418,7 +423,7 @@ async function refreshHealth() {
     for (const m of h.models) {
       const o = document.createElement("option");
       o.value = m.name;
-      o.textContent = m.name + (m.available ? "" : " (unavailable)");
+      o.textContent = m.name + (m.reasoning ? " · reasoning" : "") + (m.available ? "" : " (unavailable)");
       o.disabled = !m.available;
       el.model.appendChild(o);
     }
@@ -445,18 +450,32 @@ function syncModelChip() {
 }
 el.model.addEventListener("change", () => { store.set("vm-model", el.model.value); syncModelChip(); });
 
+const MODES = {
+  kb: { chip: "Knowledge base", tag: "", toast: "Answers will come strictly from your documents" },
+  kb_ai: { chip: "Knowledge base + AI", tag: " · KB + AI", toast: "Answers will combine your documents with AI reasoning" },
+  general: { chip: "General AI", tag: " · general knowledge", toast: "Answers will use general knowledge only" },
+};
+const modeInputs = [...document.querySelectorAll('input[name="mode"]')];
+const currentMode = () => modeInputs.find((i) => i.checked)?.value || "kb_ai";
+function setMode(m) { modeInputs.forEach((i) => { i.checked = i.value === m; }); syncMode(); }
 function syncMode() {
-  el.modeChip.textContent = el.useKb.checked ? "Knowledge base" : "General knowledge";
-  el.modeChip.classList.toggle("off", !el.useKb.checked);
-  store.set("vm-use-kb", el.useKb.checked ? "1" : "0");
+  const m = currentMode();
+  el.modeChip.textContent = MODES[m].chip;
+  el.modeChip.classList.toggle("off", m === "general");
+  el.modeChip.classList.toggle("deep", m === "kb_ai");
+  store.set("vm-mode", m);
 }
 // Set explicitly so the browser's form-state restore can't silently turn grounding off.
-el.useKb.checked = store.get("vm-use-kb") !== "0";
-el.useKb.addEventListener("change", syncMode);
+{
+  const saved = store.get("vm-mode") || (store.get("vm-use-kb") === "0" ? "general" : "kb_ai");
+  setMode(MODES[saved] ? saved : "kb_ai");
+}
+modeInputs.forEach((i) => i.addEventListener("change", syncMode));
 el.modeChip.addEventListener("click", () => {
-  el.useKb.checked = !el.useKb.checked;
-  syncMode();
-  toast(el.useKb.checked ? "Answers will use your documents" : "Answers will use general knowledge only", "info", 2600);
+  const order = Object.keys(MODES);
+  const next = order[(order.indexOf(currentMode()) + 1) % order.length];
+  setMode(next);
+  toast(MODES[next].toast, "info", 2600);
 });
 
 // ===========================================================================
@@ -465,19 +484,96 @@ el.modeChip.addEventListener("click", () => {
 const CHECK = `<svg viewBox="0 0 24 24" width="16" height="16"><path d="m5 12.5 4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 const ALERT = `<svg viewBox="0 0 24 24" width="16" height="16"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 7.5v5.5M12 16.2v.3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>`;
 
-function addDocRow(file) {
-  const ext = (file.name.split(".").pop() || "").toLowerCase();
+const X_ICON = `<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>`;
+const FILE_TYPES = ["pdf", "docx", "txt", "md"];
+const extOf = (name) => (name.split(".").pop() || "").toLowerCase();
+
+function docRowShell(name) {
+  const ext = extOf(name);
   const li = document.createElement("li");
+  li.innerHTML = `<span class="doc-icon ${FILE_TYPES.includes(ext) ? ext : ""}">${esc((ext || "doc").slice(0, 4).toUpperCase())}</span>
+    <span class="doc-body"><span class="doc-name"></span><span class="doc-meta"></span></span>
+    <span class="doc-state"></span>`;
+  li.querySelector(".doc-name").textContent = name;
+  li.querySelector(".doc-name").title = name;
+  return li;
+}
+
+// Two-step confirm: the first click arms the button, a second within 3 s acts.
+function armed(btn, label, run) {
+  let timer = 0;
+  const original = btn.innerHTML;
+  btn.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    if (!btn.classList.contains("confirm")) {
+      btn.classList.add("confirm"); btn.textContent = label;
+      timer = setTimeout(() => { btn.classList.remove("confirm"); btn.innerHTML = original; }, 3000);
+      return;
+    }
+    clearTimeout(timer);
+    btn.disabled = true;
+    try { await run(); } finally { btn.disabled = false; btn.classList.remove("confirm"); btn.innerHTML = original; }
+  });
+}
+
+// The server is the source of truth for the workspace's documents.
+function renderDocs(docs, samples) {
+  el.docList.querySelectorAll(".doc.ok").forEach((n) => n.remove());
+  for (const d of docs) {
+    const li = docRowShell(d.name);
+    li.className = "doc ok";
+    li.querySelector(".doc-meta").textContent = `${d.chunks} chunk${d.chunks === 1 ? "" : "s"}`;
+    const del = document.createElement("button");
+    del.type = "button"; del.className = "doc-del"; del.innerHTML = X_ICON;
+    del.setAttribute("aria-label", `Remove ${d.name}`); del.title = "Remove document";
+    armed(del, "Remove", () => deleteDocs(d.id, d.name));
+    li.querySelector(".doc-state").replaceWith(del);
+    el.docList.appendChild(li);
+  }
+  el.clearDocs.hidden = docs.length < 2;
+  el.kbNote.hidden = !samples;
+}
+
+function applyWorkspace(d) {
+  if (Array.isArray(d.documents)) renderDocs(d.documents, !!d.samples);
+  if (d.points) buildNodes(d.points); else refreshPoints();
+  if (d.chunks !== undefined) el.chunks.textContent = `${d.chunks} chunks`;
+}
+
+async function loadDocuments() {
+  try {
+    const r = await fetch("/api/documents", { cache: "no-store" });
+    const d = await r.json();
+    if (r.ok) renderDocs(d.documents || [], !!d.samples);
+  } catch {}
+}
+
+async function deleteDocs(id, name) {
+  try {
+    const r = await fetch(id ? `/api/documents/${encodeURIComponent(id)}` : "/api/documents", { method: "DELETE" });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    applyWorkspace(d);
+    toast(id ? `${name} removed` : "All documents removed", "ok", 2600);
+  } catch (e) { toast(`Couldn't remove: ${e.message}`, "err"); }
+}
+armed(el.clearDocs, "Confirm", () => deleteDocs(null));
+
+function addDocRow(file) {
+  const li = docRowShell(file.name);
   li.className = "doc busy";
-  li.innerHTML = `<span class="doc-icon ${ext === "pdf" ? "pdf" : "txt"}">${ext === "pdf" ? "PDF" : "TXT"}</span>
-    <span class="doc-body"><span class="doc-name"></span><span class="doc-meta">Embedding…</span></span>
-    <span class="doc-state"><span class="spinner" aria-label="Processing"></span></span>`;
-  li.querySelector(".doc-name").textContent = file.name;
-  li.querySelector(".doc-name").title = file.name;
+  li.querySelector(".doc-meta").textContent = "Embedding…";
+  li.querySelector(".doc-state").innerHTML = `<span class="spinner" aria-label="Processing"></span>`;
   el.docList.prepend(li);
   return {
-    done(meta) { li.className = "doc ok"; li.querySelector(".doc-meta").textContent = meta; li.querySelector(".doc-state").innerHTML = CHECK; },
-    fail(msg) { li.className = "doc err"; li.querySelector(".doc-meta").textContent = msg; li.querySelector(".doc-state").innerHTML = ALERT; },
+    done() { li.remove(); },
+    fail(msg) {
+      li.className = "doc err"; li.querySelector(".doc-meta").textContent = msg;
+      const x = document.createElement("button");
+      x.type = "button"; x.className = "doc-del"; x.innerHTML = X_ICON; x.setAttribute("aria-label", "Dismiss");
+      x.addEventListener("click", () => li.remove());
+      li.querySelector(".doc-state").replaceWith(x);
+    },
   };
 }
 
@@ -487,7 +583,7 @@ async function uploadFile(file) {
   const ext = (file.name.split(".").pop() || "").toLowerCase();
   const row = addDocRow(file);
   const fail = (msg) => { row.fail(msg); toast(`${file.name}: ${msg}`, "err", 5200); };
-  if (!["pdf", "txt"].includes(ext)) return fail("Only PDF and TXT files are supported");
+  if (!FILE_TYPES.includes(ext)) return fail("Only PDF, DOCX, TXT and MD files are supported");
   if (file.size > 4 * 1024 * 1024) return fail("File is larger than 4 MB");
 
   const fd = new FormData(); fd.append("file", file);
@@ -497,10 +593,9 @@ async function uploadFile(file) {
     let d;
     try { d = JSON.parse(raw); } catch { throw new Error(`Upload failed (HTTP ${r.status})`); }
     if (!r.ok) throw new Error(d.error || "Upload failed");
-    row.done(`${d.indexed} chunks indexed`);
-    toast(`${file.name} added to the knowledge base`, "ok");
-    if (d.points) buildNodes(d.points); else refreshPoints();
-    if (d.chunks !== undefined) el.chunks.textContent = `${d.chunks} chunks`;
+    row.done();
+    applyWorkspace(d);
+    toast(d.replaced ? `${file.name} updated (${d.indexed} chunks)` : `${file.name} added (${d.indexed} chunks)`, "ok");
   } catch (e) { fail(e.message || String(e)); }
 }
 
@@ -604,13 +699,35 @@ function addAssistant(model) {
 
 // Light up the given chunks in the embedding map (passage text is never shown).
 function locate(chip, ids) {
+  ids = ids.filter((i) => i !== null && i !== undefined);
+  if (!ids.length) { toast("This conversation was restored; ask again to see its sources in the map.", "info", 3200); return; }
   if (activeCite) activeCite.classList.remove("active");
   activeCite = chip; chip?.classList.add("active");
+  hiEpoch++;
   if (!busy) { setHi(ids); setVizStatus(`${ids.length} highlighted`, true); }
   if (!inspectorIsOpen()) setInspector(true);
 }
 
-function finalizeAssistant(msg, answer, context, { stopped = false, error = null } = {}) {
+const THUMB = (down) => `<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"${down ? ' style="transform:rotate(180deg)"' : ""}><path d="M7.5 10.5v9h-3v-9h3Zm0 0L11 4a2 2 0 0 1 2.9 1.9l-.5 3.6H18a2 2 0 0 1 2 2.3l-1.1 6.5a2 2 0 0 1-2 1.7H7.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>`;
+const DOWNLOAD = `<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M12 4v11m0 0-4-4m4 4 4-4M5 19.5h14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+
+function downloadAnswer(question, answer, sources) {
+  const md = `# ${question}\n\n${answer}\n` + (sources.length ? `\n---\nSources: ${sources.join(", ")}\n` : "");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([md], { type: "text/markdown;charset=utf-8" }));
+  a.download = `${question.replace(/[^\w\- ]+/g, "").trim().slice(0, 60) || "answer"}.md`;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function sendFeedback(rating, meta) {
+  const fd = new FormData();
+  fd.append("rating", rating); fd.append("mode", meta.mode || ""); fd.append("model", meta.model || "");
+  fd.append("sources", String(meta.sources || 0));
+  return fetch("/api/feedback", { method: "POST", body: fd }).then((r) => r.ok);
+}
+
+function finalizeAssistant(msg, answer, context, { stopped = false, error = null, question = "", mode = "", model = "", restored = false } = {}) {
   msg.answer.innerHTML = answer ? renderMarkdown(answer) : "";
   if (error) {
     const c = document.createElement("div"); c.className = "callout"; c.setAttribute("role", "alert");
@@ -657,6 +774,29 @@ function finalizeAssistant(msg, answer, context, { stopped = false, error = null
       catch { toast("Couldn't access the clipboard", "err"); }
     });
     foot.appendChild(copy);
+
+    const dl = document.createElement("button");
+    dl.type = "button"; dl.className = "act-btn"; dl.innerHTML = `${DOWNLOAD}<span>Export</span>`;
+    dl.title = "Download this answer as Markdown";
+    dl.addEventListener("click", () => downloadAnswer(question || "Answer", answer, [...bySource.keys()]));
+    foot.appendChild(dl);
+
+    if (!restored && !error) {
+      const votes = ["up", "down"].map((rating) => {
+        const v = document.createElement("button");
+        v.type = "button"; v.className = "act-btn"; v.innerHTML = THUMB(rating === "down");
+        v.setAttribute("aria-label", rating === "up" ? "Good answer" : "Bad answer");
+        v.title = rating === "up" ? "Good answer" : "Bad answer";
+        v.addEventListener("click", async () => {
+          votes.forEach((b) => { b.disabled = true; });
+          v.classList.add("on");
+          const ok = await sendFeedback(rating, { mode, model, sources: bySource.size }).catch(() => false);
+          toast(ok ? "Thanks for the feedback" : "Couldn't send feedback", ok ? "ok" : "err", 2200);
+        });
+        foot.appendChild(v);
+        return v;
+      });
+    }
   }
   if (foot.childElementCount) msg.extra.appendChild(foot);
 }
@@ -671,20 +811,23 @@ function syncSendState() {
   el.send.disabled = !busy && (!el.query.value.trim() || !el.model.value);
 }
 
+const nSrc = (ctx) => new Set(ctx.map((c) => c.source)).size;
 async function ask(text) {
   if (busy) return;
   setBusy(true);
   setHi([]);
   if (el.title.textContent === "New conversation") el.title.textContent = text.length > 70 ? text.slice(0, 70) + "…" : text;
   addUser(text);
-  const useKb = el.useKb.checked;
-  const msg = addAssistant(el.model.value + (useKb ? "" : " · general knowledge"));
+  const mode = currentMode();
+  const useKb = mode !== "general";
+  const msg = addAssistant(el.model.value + MODES[mode].tag);
   if (!useKb) msg.thinkingText.textContent = "Thinking…";
 
   const fd = new FormData();
   fd.append("query", text);
   fd.append("model", el.model.value || "");
   fd.append("safe_prompt", useKb ? "false" : "true");
+  fd.append("mode", mode);
   fd.append("history", JSON.stringify(history.slice(-8)));
 
   controller = new AbortController();
@@ -723,7 +866,7 @@ async function ask(text) {
         if (ev[1] === "meta") {
           context = payload.context || [];
           matchedIds = payload.ids || [];
-          if (useKb) msg.thinkingText.textContent = context.length ? `Reading ${new Set(context.map((c) => c.source)).size} source${new Set(context.map((c) => c.source)).size === 1 ? "" : "s"}…` : "Nothing relevant found, answering generally…";
+          if (useKb) msg.thinkingText.textContent = context.length ? `Reading ${nSrc(context)} source${nSrc(context) === 1 ? "" : "s"}${mode === "kb_ai" ? " and reasoning" : ""}…` : "Nothing relevant found, answering generally…";
           // The map animation runs alongside the answer; it never delays the text.
           revealReady = true;
           if (useKb && inspectorIsOpen()) cinematic = scanWave().then(() => focus(matchedIds)).catch(() => {});
@@ -741,8 +884,11 @@ async function ask(text) {
   } finally {
     finished = true;
     if (frame) cancelAnimationFrame(frame);
-    finalizeAssistant(msg, answer, context, { stopped, error });
-    if (answer && !error) history.push({ role: "user", content: text }, { role: "assistant", content: answer });
+    finalizeAssistant(msg, answer, context, { stopped, error, question: text, mode, model: el.model.value });
+    if (answer && !error) {
+      history.push({ role: "user", content: text }, { role: "assistant", content: answer });
+      saveTurn(text, answer, context, mode, el.model.value);
+    }
     controller = null;
     setBusy(false);
     el.query.focus();
@@ -758,8 +904,68 @@ function newConversation() {
   el.title.textContent = "New conversation";
   activeCite = null;
   history = [];
+  conv = null;
+  renderChats();
   setSidebar(false);
   el.query.focus();
+}
+
+// ---------------------------------------------------------------------------
+// Saved conversations — kept only in this browser (localStorage). Answers are
+// already privacy-filtered by the server; document text is never stored.
+// ---------------------------------------------------------------------------
+const MAX_CHATS = 30;
+function loadChats() {
+  try { const c = JSON.parse(store.get("vm-chats") || "[]"); return Array.isArray(c) ? c : []; } catch { return []; }
+}
+function saveChats(chats) { store.set("vm-chats", JSON.stringify(chats.slice(0, MAX_CHATS))); }
+
+function saveTurn(q, a, context, mode, model) {
+  const chats = loadChats();
+  if (!conv) conv = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), title: q.slice(0, 80), turns: [] };
+  conv.ts = Date.now();
+  conv.turns.push({ q, a, mode, model, ctx: (context || []).map((c) => ({ source: c.source })) });
+  saveChats([conv, ...chats.filter((c) => c.id !== conv.id)]);
+  renderChats();
+}
+
+function renderChats() {
+  const chats = loadChats();
+  el.recent.hidden = !chats.length;
+  el.chatList.innerHTML = "";
+  for (const c of chats) {
+    const li = document.createElement("li");
+    li.className = "chat-item" + (conv && conv.id === c.id ? " active" : "");
+    const open = document.createElement("button");
+    open.type = "button"; open.className = "chat-open"; open.textContent = c.title; open.title = c.title;
+    open.addEventListener("click", () => openChat(c.id));
+    const del = document.createElement("button");
+    del.type = "button"; del.className = "chat-del"; del.innerHTML = X_ICON;
+    del.setAttribute("aria-label", `Delete conversation: ${c.title}`);
+    del.addEventListener("click", () => {
+      saveChats(loadChats().filter((x) => x.id !== c.id));
+      if (conv && conv.id === c.id) newConversation(); else renderChats();
+    });
+    li.append(open, del);
+    el.chatList.appendChild(li);
+  }
+}
+
+function openChat(id) {
+  const c = loadChats().find((x) => x.id === id);
+  if (!c || busy) return;
+  newConversation();
+  conv = c;
+  el.title.textContent = c.title.length > 70 ? c.title.slice(0, 70) + "…" : c.title;
+  for (const t of c.turns) {
+    addUser(t.q);
+    const msg = addAssistant(t.model + ((MODES[t.mode] || {}).tag || ""));
+    const ctx = (t.ctx || []).map((x) => ({ id: null, source: x.source }));
+    finalizeAssistant(msg, t.a, ctx, { question: t.q, mode: t.mode, model: t.model, restored: true });
+    history.push({ role: "user", content: t.q }, { role: "assistant", content: t.a });
+  }
+  renderChats();
+  scrollToEnd();
 }
 $("#new-chat").addEventListener("click", newConversation);
 
@@ -789,4 +995,6 @@ $("#suggestions").addEventListener("click", (e) => {
 syncMode();
 refreshHealth();
 refreshPoints();
+loadDocuments();
+renderChats();
 setInterval(() => { if (!busy && !document.hidden) refreshHealth(); }, 30000);

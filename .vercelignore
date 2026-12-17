@@ -12,3 +12,7 @@ req.txt
 setup_run.md
 tests/
 requirements-dev.txt
+.github/
+eval/
+AGENT.md
+SECURITY.md

@@ -47,8 +47,10 @@ locally (git-ignored) and Vercel environment variables in production.
 5. **(Recommended) Persistent uploads:** in the project go to **Storage → Create
    Database → Upstash for Redis** and connect it to the project. That sets
    `KV_REST_API_URL` / `KV_REST_API_TOKEN` automatically. **Redeploy** afterwards.
-   Without it, uploaded documents stay in memory only and disappear whenever the
-   function cold-starts. The status pill then shows `online · ephemeral`.
+   Without it, uploads are **disabled** on Vercel. Serverless instances don't
+   share memory, so an upload would only reach whichever instance handled it.
+   Chat still works against the seed data, and the status pill shows
+   `online · read-only`.
 
 Or use the CLI:
 ```bash
@@ -59,12 +61,17 @@ vercel --prod
 ```
 
 ### Limits to know
-- **Upload size: 4 MB max.** Vercel rejects request bodies over 4.5 MB.
-- **Shared knowledge base.** Anyone with the URL can upload into the same index.
-  `MAX_CHUNKS` (default 2000) caps how much it can grow.
-- **Models.** The list comes from `GROQ_MODELS`, which defaults to
-  `llama-3.3-70b-versatile,llama-3.1-8b-instant`. Models that Groq no longer
-  serves show as *unavailable*. See https://console.groq.com/docs/models.
+- **Uploads: `.pdf` / UTF-8 `.txt` only, 4 MB max** (Vercel rejects bodies over
+  4.5 MB), and at most `MAX_UPLOAD_CHUNKS` (default 400) chunks per document so
+  embedding fits in the 60 s function limit.
+- **Shared knowledge base.** Anyone with the URL can upload into the same index,
+  and their text can show up as retrieved context in other people's answers.
+  Don't make the URL public if that matters to you. The store holds at most
+  `MAX_CHUNKS` (default 2000) uploaded chunks. After that the oldest are
+  evicted, so new uploads never get blocked. To wipe it, delete the
+  `vectormind:*` keys in the Upstash console.
+- **Models.** The lists come from `OPENAI_MODELS` / `GROQ_MODELS`. Models your
+  key can't access show as *unavailable*.
 
 ---
 

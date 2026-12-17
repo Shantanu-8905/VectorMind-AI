@@ -328,7 +328,9 @@ async function refreshHealth() {
   try {
     const h = await (await fetch("/api/health")).json();
     statusEl.className = "pill " + (h.llm_ready ? "pill--up" : "pill--down");
-    statusEl.querySelector(".pill-text").textContent = h.llm_ready ? (h.persistent ? "online" : "online · ephemeral") : "offline";
+    statusEl.querySelector(".pill-text").textContent = !h.llm_ready ? "offline"
+      : !h.uploads_enabled ? "online · read-only"
+      : h.persistent ? "online" : "online · ephemeral";
     statVectors.textContent = h.vectors;
     statChunks.textContent = h.chunks;
     const prev = modelSelect.value;
@@ -358,7 +360,9 @@ async function uploadFile(file) {
   const fd = new FormData(); fd.append("file", file);
   try {
     const r = await fetch("/api/upload", { method: "POST", body: fd });
-    const d = await r.json();
+    const raw = await r.text();
+    let d;
+    try { d = JSON.parse(raw); } catch { throw new Error(`Upload failed (HTTP ${r.status})`); }
     if (!r.ok) throw new Error(d.error || "upload failed");
     uploadMsg.className = "upload-msg ok"; uploadMsg.textContent = `Indexed ${d.indexed} chunks · ${d.vectors} vectors`;
     statVectors.textContent = d.vectors; statChunks.textContent = d.chunks;
@@ -427,6 +431,12 @@ async function ask(text) {
 
   try {
     const resp = await fetch("/api/ask", { method: "POST", body: fd });
+    if (!resp.ok) {
+      const body = await resp.text();
+      let msg = `HTTP ${resp.status}`;
+      try { const j = JSON.parse(body); msg = j.error || (typeof j.detail === "string" ? j.detail : msg); } catch {}
+      throw new Error(`Request failed: ${msg}`);
+    }
     const reader = resp.body.getReader();
     const dec = new TextDecoder();
     let buf = "";

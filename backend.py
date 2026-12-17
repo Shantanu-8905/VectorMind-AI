@@ -29,10 +29,12 @@ On Vercel, api/index.py imports `app` from here.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
 import socket
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import fitz  # PyMuPDF
@@ -68,6 +70,9 @@ EMBEDDING_DIM = 384
 TOP_K = 3
 MAX_UPLOAD_BYTES = 4 * 1024 * 1024  # Vercel rejects request bodies over 4.5 MB
 MAX_CHUNKS = int(os.environ.get("MAX_CHUNKS", "2000"))
+# Per-upload cap keeps embedding well inside Vercel's 60 s function limit.
+MAX_UPLOAD_CHUNKS = int(os.environ.get("MAX_UPLOAD_CHUNKS", "400"))
+ON_VERCEL = bool(os.environ.get("VERCEL"))
 
 
 def _model_list(var: str, default: str) -> list[str]:
@@ -119,37 +124,45 @@ REDIS_KEY = f"vectormind:chunks:{EMBED_PROVIDER or 'none'}"
 def embed(texts: list[str], batch_size: int = 32) -> np.ndarray:
     if not EMBED_PROVIDER:
         raise RuntimeError("No embedding provider: set HF_TOKEN or OPENAI_API_KEY.")
-    out = []
-    for i in range(0, len(texts), batch_size):
-        batch = texts[i : i + batch_size]
-        if EMBED_PROVIDER == "hf":
-            res = requests.post(
-                HF_EMBED_URL,
-                headers={"Authorization": f"Bearer {HF_TOKEN}"},
-                json={"inputs": batch},
-                timeout=60,
-            )
-        else:
-            res = requests.post(
-                f"{PROVIDERS['openai']['url']}/embeddings",
-                headers={"Authorization": f"Bearer {PROVIDERS['openai']['key']}"},
-                json={"model": OPENAI_EMBED_MODEL, "input": batch, "dimensions": EMBEDDING_DIM},
-                timeout=60,
-            )
-        if res.status_code != 200:
-            raise RuntimeError(f"Embedding API error {res.status_code}: {res.text[:200]}")
-        body = res.json()
-        out.extend(body if EMBED_PROVIDER == "hf" else [d["embedding"] for d in body["data"]])
-    vectors = np.asarray(out, dtype="float32")
+    batches = [texts[i : i + batch_size] for i in range(0, len(texts), batch_size)]
+    # Batches run concurrently so large uploads fit in the serverless time budget.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_embed_batch, batches))
+    vectors = np.asarray([v for r in results for v in r], dtype="float32").reshape(-1, EMBEDDING_DIM)
     # Match SentenceTransformer's normalised output (the seed vectors are unit-length).
     norms = np.linalg.norm(vectors, axis=1, keepdims=True)
     norms[norms == 0] = 1.0
     return vectors / norms
 
 
+def _embed_batch(batch: list[str]) -> list[list[float]]:
+    if EMBED_PROVIDER == "hf":
+        res = requests.post(
+            HF_EMBED_URL,
+            headers={"Authorization": f"Bearer {HF_TOKEN}"},
+            json={"inputs": batch},
+            timeout=50,
+        )
+    else:
+        res = requests.post(
+            f"{PROVIDERS['openai']['url']}/embeddings",
+            headers={"Authorization": f"Bearer {PROVIDERS['openai']['key']}"},
+            json={"model": OPENAI_EMBED_MODEL, "input": batch, "dimensions": EMBEDDING_DIM},
+            timeout=50,
+        )
+    if res.status_code != 200:
+        raise RuntimeError(f"Embedding API error {res.status_code}: {res.text[:200]}")
+    body = res.json()
+    return body if EMBED_PROVIDER == "hf" else [d["embedding"] for d in body["data"]]
+
+
 # --------------------------------------------------------------------------- #
 # Vector store: seed vectors + uploaded chunks (Redis or in-memory)
 # --------------------------------------------------------------------------- #
+REDIS_VER_KEY = f"{REDIS_KEY}:ver"
+REDIS_BATCH = 100  # rows per RPUSH / LRANGE page; ~2.3 KB each keeps requests well under 1 MB
+
+
 def _redis(*commands: list) -> list:
     """Run commands through the Upstash REST pipeline endpoint."""
     res = requests.post(
@@ -159,7 +172,21 @@ def _redis(*commands: list) -> list:
         timeout=15,
     )
     res.raise_for_status()
+    # Upstash reports per-command failures inside a 200 response.
+    errors = [r["error"] for r in res.json() if "error" in r]
+    if errors:
+        raise RuntimeError(f"Redis error: {errors[0]}")
     return [r.get("result") for r in res.json()]
+
+
+def _encode_row(text: str, vector: np.ndarray) -> str:
+    v = base64.b64encode(np.asarray(vector, dtype="<f4").tobytes()).decode("ascii")
+    return json.dumps({"t": text, "v": v})
+
+
+def _decode_row(row: str) -> tuple[str, np.ndarray]:
+    item = json.loads(row)
+    return item["t"], np.frombuffer(base64.b64decode(item["v"]), dtype="<f4")
 
 
 class VectorStore:
@@ -173,23 +200,30 @@ class VectorStore:
             else None
         )
         self.persistent = bool(REDIS_URL and REDIS_TOKEN)
-        # Uploaded chunks, cached in-process. With Redis we re-sync whenever
-        # another instance has appended (detected via LLEN).
+        # Uploaded chunks, cached in-process. With Redis we re-sync whenever the
+        # version counter moves (any instance's add bumps it, even when eviction
+        # keeps the list length unchanged).
         self._docs: list[str] = []
         self._vecs = np.zeros((0, EMBEDDING_DIM), dtype="float32")
+        self._ver: str | None = None
 
     def _sync(self) -> None:
         if not self.persistent:
             return
-        (length,) = _redis(["LLEN", REDIS_KEY])
-        if length == len(self._docs):
+        ver, length = _redis(["GET", REDIS_VER_KEY], ["LLEN", REDIS_KEY])
+        if self._ver is not None and ver == self._ver:
             return
-        (rows,) = _redis(["LRANGE", REDIS_KEY, "0", "-1"])
-        items = [json.loads(r) for r in rows]
-        self._docs = [it["t"] for it in items]
-        self._vecs = np.asarray(
-            [it["v"] for it in items], dtype="float32"
-        ).reshape(-1, EMBEDDING_DIM)
+        pages = _redis(*[
+            ["LRANGE", REDIS_KEY, str(i), str(i + REDIS_BATCH - 1)]
+            for i in range(0, length, REDIS_BATCH)
+        ]) if length else []
+        rows = [_decode_row(r) for page in pages for r in page]
+        self._docs = [t for t, _ in rows]
+        self._vecs = (
+            np.vstack([v for _, v in rows]) if rows
+            else np.zeros((0, EMBEDDING_DIM), dtype="float32")
+        )
+        self._ver = ver
 
     @property
     def seed_vecs(self) -> np.ndarray:
@@ -205,17 +239,16 @@ class VectorStore:
         return self.seed_docs + self._docs, np.vstack([self.seed_vecs, self._vecs])
 
     def add(self, texts: list[str], vectors: np.ndarray) -> None:
-        self._sync()
-        if len(self._docs) + len(texts) > MAX_CHUNKS:
-            raise ValueError(f"Knowledge base is full ({MAX_CHUNKS} chunk limit).")
+        """Append chunks; once MAX_CHUNKS is reached the oldest uploads are evicted."""
         if self.persistent:
-            rows = [
-                json.dumps({"t": t, "v": [round(float(x), 6) for x in v]})
-                for t, v in zip(texts, vectors)
-            ]
-            _redis(["RPUSH", REDIS_KEY, *rows])
-        self._docs.extend(texts)
-        self._vecs = np.vstack([self._vecs, vectors])
+            rows = [_encode_row(t, v) for t, v in zip(texts, vectors)]
+            for i in range(0, len(rows), REDIS_BATCH):
+                _redis(["RPUSH", REDIS_KEY, *rows[i : i + REDIS_BATCH]])
+            _redis(["LTRIM", REDIS_KEY, str(-MAX_CHUNKS), "-1"], ["INCR", REDIS_VER_KEY])
+            self._ver = None  # force a re-read on next access
+            return
+        self._docs = (self._docs + texts)[-MAX_CHUNKS:]
+        self._vecs = np.vstack([self._vecs, vectors])[-MAX_CHUNKS:]
 
 
 store = VectorStore()
@@ -337,6 +370,7 @@ def health() -> JSONResponse:
         {
             "llm_ready": bool(served) and bool(EMBED_PROVIDER),
             "persistent": store.persistent,
+            "uploads_enabled": store.persistent or not ON_VERCEL,
             "models": [{"name": m, "available": m in served} for m in AVAILABLE_MODELS],
             "chunks": n,
             "vectors": n,
@@ -354,28 +388,51 @@ def points() -> JSONResponse:
 
 @app.post("/api/upload")
 async def upload(file: UploadFile = File(...)) -> JSONResponse:
+    # Serverless instances don't share memory, so without Redis an upload would
+    # only be visible to whichever instance happened to handle it.
+    if ON_VERCEL and not store.persistent:
+        return JSONResponse(
+            {"error": "Uploads need Upstash Redis on Vercel (see setup_run.md)."},
+            status_code=503,
+        )
     data = await file.read()
     if len(data) > MAX_UPLOAD_BYTES:
         return JSONResponse({"error": "File too large (4 MB max)."}, status_code=413)
     name = (file.filename or "").lower()
-    try:
-        if name.endswith(".pdf") or (file.content_type == "application/pdf"):
+    if name.endswith(".pdf"):
+        try:
             content = extract_text_from_pdf(data)
-        else:
-            content = data.decode("utf-8", errors="ignore")
-    except Exception as exc:  # noqa: BLE001
-        return JSONResponse({"error": f"Could not read file: {exc}"}, status_code=400)
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse({"error": f"Could not read PDF: {exc}"}, status_code=400)
+    elif name.endswith(".txt"):
+        try:
+            content = data.decode("utf-8-sig")  # strict: reject binary / UTF-16
+        except UnicodeDecodeError:
+            return JSONResponse({"error": "Text file must be UTF-8."}, status_code=400)
+        if "\x00" in content:
+            return JSONResponse({"error": "File looks binary, not text."}, status_code=400)
+    else:
+        return JSONResponse({"error": "Only .pdf and .txt files are supported."}, status_code=415)
 
     chunks = chunk_text(content)
     if not chunks:
         return JSONResponse({"error": "No valid text found in document."}, status_code=400)
+    if len(chunks) > MAX_UPLOAD_CHUNKS:
+        return JSONResponse(
+            {"error": f"Document too long ({len(chunks)} chunks, max {MAX_UPLOAD_CHUNKS})."},
+            status_code=413,
+        )
 
     try:
         store.add(chunks, embed(chunks))
-    except (RuntimeError, ValueError, requests.RequestException) as exc:
+    except (RuntimeError, requests.RequestException) as exc:
         return JSONResponse({"error": str(exc)}, status_code=502)
 
-    pts = project_index_to_3d()
+    # The chunks are committed; a failed refresh must not look like a failed upload.
+    try:
+        pts = project_index_to_3d()
+    except (RuntimeError, requests.RequestException):
+        return JSONResponse({"indexed": len(chunks)})
     return JSONResponse(
         {"indexed": len(chunks), "chunks": len(pts), "vectors": len(pts), "points": pts}
     )
@@ -443,19 +500,28 @@ def ask(
                     yield sse("error", {"message": f"LLM API error {resp.status_code}: {resp.text[:200]}"})
                     yield sse("done", {})
                     return
-                for line in resp.iter_lines(decode_unicode=True):
-                    if not line or not line.startswith("data:"):
+                # Decode bytes ourselves: SSE responses often omit a charset, and
+                # requests would then fall back to ISO-8859-1 and garble non-ASCII.
+                for raw in resp.iter_lines():
+                    line = raw.decode("utf-8", errors="replace")
+                    if not line.startswith("data:"):
                         continue
                     data = line[5:].strip()
                     if data == "[DONE]":
                         break
-                    choices = json.loads(data).get("choices") or [{}]
-                    delta = choices[0].get("delta") or {}
-                    piece = delta.get("content")
+                    chunk = json.loads(data)
+                    if "error" in chunk:
+                        err = chunk["error"]
+                        yield sse("error", {"message": err.get("message", str(err)) if isinstance(err, dict) else str(err)})
+                        break
+                    choices = chunk.get("choices") or [{}]
+                    piece = (choices[0].get("delta") or {}).get("content")
                     if piece:
                         yield sse("token", {"text": piece})
         except requests.RequestException as exc:
             yield sse("error", {"message": f"Error contacting LLM API: {exc}"})
+        except (ValueError, AttributeError) as exc:
+            yield sse("error", {"message": f"Malformed response from LLM API: {exc}"})
         yield sse("done", {})
 
     return StreamingResponse(
@@ -468,7 +534,7 @@ def ask(
 # --------------------------------------------------------------------------- #
 # Static frontend (local runs only — on Vercel the CDN serves public/)
 # --------------------------------------------------------------------------- #
-if not os.environ.get("VERCEL"):
+if not ON_VERCEL:
 
     @app.get("/")
     def root() -> FileResponse:

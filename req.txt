@@ -1,11 +1,17 @@
-# VectorMind-AI dependencies
+# VectorMind-AI LEGACY dependencies (Streamlit app.py + index_builder.py).
+# The deployed app uses requirements.txt instead.
 # Install with:  pip install -r req.txt
 #
 # NOTE: Do NOT add a package named "fitz" here. PyMuPDF already provides the
 # `fitz` import. The standalone PyPI "fitz" package is an unrelated (broken)
 # project and will shadow PyMuPDF, causing `import fitz` to crash.
 
-streamlit
+# --- Web backend (new HTML frontend) ---
+fastapi
+uvicorn[standard]
+python-multipart
+
+# --- RAG core ---
 faiss-cpu
 sentence-transformers
 transformers
@@ -13,3 +19,6 @@ torch
 PyMuPDF
 requests
 nltk
+
+# --- Legacy Streamlit UI (optional; kept for reference) ---
+streamlit

@@ -1,0 +1,9 @@
+# VectorMind-AI — cloud deps (used by Vercel and by `python backend.py`).
+# The heavy local stack (torch, sentence-transformers, faiss) lives in req.txt
+# and is only needed for the legacy Streamlit app / index_builder.py.
+fastapi>=0.110
+python-multipart
+numpy
+requests
+PyMuPDF
+uvicorn

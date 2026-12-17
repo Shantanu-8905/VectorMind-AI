@@ -1,195 +1,103 @@
-# VectorMind-AI — Setup & Run Guide
+# VectorMind-AI — Setup, Run & Deploy Guide
 
-A local, offline-first RAG chatbot: upload PDFs/text, they get embedded into a
-FAISS vector index, and a locally-running LLM (via **Ollama**) answers your
-questions using the retrieved context — all wrapped in a Streamlit UI.
+A RAG chatbot: upload PDFs/text, they get embedded into a vector index, and an
+LLM answers your questions using the retrieved context. The 3D scene renders
+your actual vectors (PCA-projected to 3D); the nodes retrieved for each question
+pulse in real time, and answers stream token-by-token over Server-Sent Events.
 
-This guide takes a freshly cloned copy to a running app.
-
----
-
-## 1. Prerequisites
-
-| Requirement | Notes |
-|-------------|-------|
-| **Python 3.10 – 3.11** | 3.11 is tested. Check with `python --version`. |
-| **pip** | Comes with Python. |
-| **Ollama** | Local LLM runtime — install from https://ollama.com/download |
-| **Git** | To clone the repo. |
-| **~4 GB free disk** | For the embedding model + at least one LLM. |
-
----
-
-## 2. Clone the repository
-
-```bash
-git clone <your-repo-url>
-cd VectorMind-AI
+### Architecture
+```
+browser (public/index.html + app.js, Three.js)
+   │  REST + SSE
+   ▼
+backend.py (FastAPI)  ── on Vercel: api/index.py serverless function
+   ├─ /api/health   LLM status + models + index stats
+   ├─ /api/points   vectors → PCA → 3D coordinates for the scene
+   ├─ /api/upload   PDF/TXT → chunk → embed → store
+   └─ /api/ask      retrieve top-3 → stream answer from Groq (SSE)
+   │
+   ▼
+HF Inference API (all-MiniLM-L6-v2) · numpy L2 search · Upstash Redis · Groq
 ```
 
 ---
 
-## 3. Create a virtual environment (recommended)
+## 1. Get API keys (both free)
 
-Keeping dependencies isolated avoids the kind of package collision that breaks
-`fitz`/PyMuPDF (see Troubleshooting).
-
-**Windows (PowerShell):**
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-```
-
-**macOS / Linux:**
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-```
+| Key | Where |
+|-----|-------|
+| `GROQ_API_KEY` | https://console.groq.com/keys |
+| `HF_TOKEN` | https://huggingface.co/settings/tokens. Create a **Read** token (or a fine-grained one with *Make calls to Inference Providers*). |
 
 ---
 
-## 4. Install Python dependencies
+## 2. Deploy to Vercel
 
+1. Push this repo to GitHub.
+2. Go to https://vercel.com/new and **import the repo**. Leave the Framework
+   Preset as **Other**. No build command is needed.
+3. Under **Environment Variables**, add `GROQ_API_KEY` and `HF_TOKEN`.
+4. Click **Deploy**.
+5. **(Recommended) Persistent uploads:** in the project go to **Storage → Create
+   Database → Upstash for Redis** and connect it to the project. That sets
+   `KV_REST_API_URL` / `KV_REST_API_TOKEN` automatically. **Redeploy** afterwards.
+   Without it, uploaded documents stay in memory only and disappear whenever the
+   function cold-starts. The status pill then shows `online · ephemeral`.
+
+Or use the CLI:
 ```bash
-pip install --upgrade pip
-pip install -r req.txt
+npm i -g vercel
+vercel                # first run links the project
+vercel env add GROQ_API_KEY
+vercel env add HF_TOKEN
+vercel --prod
 ```
 
-> ⚠️ **Do NOT run `pip install fitz`.** PyMuPDF already provides the `fitz`
-> module. The standalone PyPI `fitz` package is an unrelated, broken project
-> that shadows PyMuPDF and makes `import fitz` crash. `req.txt` intentionally
-> lists only `PyMuPDF`.
+### Limits to know
+- **Upload size: 4 MB max.** Vercel rejects request bodies over 4.5 MB.
+- **Shared knowledge base.** Anyone with the URL can upload into the same index.
+  `MAX_CHUNKS` (default 2000) caps how much it can grow.
+- **Models.** The list comes from `GROQ_MODELS`, which defaults to
+  `llama-3.3-70b-versatile,llama-3.1-8b-instant`. Models that Groq no longer
+  serves show as *unavailable*. See https://console.groq.com/docs/models.
 
 ---
 
-## 5. Install & start Ollama, then pull a model
-
-1. Install Ollama: https://ollama.com/download
-2. Start the Ollama server (the app also tries to auto-start it, but doing it
-   manually is more reliable):
-
-   ```bash
-   ollama serve
-   ```
-
-3. In a **separate** terminal, pull at least one supported model. The app knows
-   about `llama3`, `mistral`, and `gemma`:
-
-   ```bash
-   ollama pull llama3
-   # optional extras:
-   ollama pull mistral
-   ollama pull gemma
-   ```
-
-   Models you haven't pulled show up as 🔴 (not available) in the UI; pulled
-   models show 🟢.
-
-Verify the server is reachable:
-```bash
-curl http://localhost:11434/api/tags
-```
-
----
-
-## 6. (Optional) Seed the vector index
-
-The repo ships with a prebuilt `faiss_index.index` + `doc_metadata.pkl`
-containing a few demo sentences, so you can skip this. To rebuild that starter
-index from scratch:
+## 3. Run locally
 
 ```bash
-python index_builder.py
-```
-
-You don't need this step to use the app — you can also just upload your own
-documents from the UI once it's running.
-
----
-
-## 7. Run the app
-
-**This is a Streamlit app — do NOT run `python app.py`.** Use:
-
-```bash
-python -m streamlit run app.py
-```
-
-or, if the `streamlit` command is on your PATH:
-
-```bash
-streamlit run app.py
-```
-
-Then open the URL it prints (default **http://localhost:8501**) in your browser.
-
-To run headless / on a specific port:
-```bash
-python -m streamlit run app.py --server.headless true --server.port 8501
-```
-
----
-
-## 8. Using the app
-
-1. **Choose a model** from the dropdown (🟢 = installed, 🔴 = not pulled).
-2. **Upload a document** (`.pdf` or `.txt`) in the *Upload Document* section —
-   it's chunked, embedded, and added to the FAISS index automatically.
-3. **Ask a question** — the top-3 most relevant chunks are retrieved and sent to
-   the LLM as context.
-4. **Safe Prompt Mode** (sidebar) skips retrieved context and answers from the
-   model's general knowledge only — useful for privacy-sensitive queries.
-5. **Theme** toggle switches between light and dark.
-6. Prior Q&A (with the retrieved context) is kept in **Chat History** for the
-   session.
-
----
-
-## 9. Troubleshooting
-
-**`RuntimeError: Directory 'static/' does not exist` on `import fitz`**
-The wrong `fitz` package is installed and shadowing PyMuPDF. Fix:
-```bash
-pip uninstall -y fitz
-pip install --force-reinstall --no-deps PyMuPDF
-```
-Verify:
-```bash
-python -c "import fitz; print(fitz.__version__)"
-```
-
-**`streamlit: command not found` (exit 127)**
-Streamlit isn't on your PATH. Run it as a module instead:
-```bash
-python -m streamlit run app.py
-```
-
-**App says "Ollama not running" / can't start it**
-Start it manually in its own terminal and leave it running:
-```bash
-ollama serve
-```
-
-**"Selected model is not available in Ollama"**
-Pull the model first: `ollama pull llama3` (or `mistral` / `gemma`).
-
-**Slow first run**
-On first launch the app downloads the `all-MiniLM-L6-v2` embedding model and the
-`bert-base-uncased` tokenizer. This is a one-time download; later runs are faster.
-
----
-
-## Quick reference
-
-```bash
-# one-time setup
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1        # Windows
 # source .venv/bin/activate         # macOS/Linux
-pip install -r req.txt
-ollama pull llama3
-
-# every run
-ollama serve                        # terminal 1 (leave running)
-python -m streamlit run app.py      # terminal 2
+pip install -r requirements.txt
+copy .env.example .env              # then fill in your keys
+python backend.py                   # → http://localhost:8000
 ```
+
+> ⚠️ **Do NOT run `pip install fitz`.** PyMuPDF already provides `fitz`. The
+> separate PyPI `fitz` package is broken and shadows it. Fix:
+> `pip uninstall -y fitz && pip install --force-reinstall --no-deps PyMuPDF`
+
+---
+
+## 4. Using the app
+
+1. **Choose a model** from the sidebar dropdown.
+2. **Drop a document** (`.pdf` or `.txt`, ≤ 4 MB). It gets chunked, embedded, and
+   added to the index, and its new nodes appear in the 3D scene.
+3. **Ask a question.** The top-3 nearest vectors pulse teal and the answer
+   streams in. Expand *retrieved vectors* to see the chunks and their distances.
+4. **Safe Prompt Mode** skips retrieval and answers from general knowledge.
+
+---
+
+## 5. Legacy offline version (Ollama + Streamlit)
+
+The original fully-local stack still works for offline use:
+```bash
+pip install -r req.txt
+ollama serve && ollama pull llama3
+python -m streamlit run app.py
+```
+`seed_index.json` was exported from `faiss_index.index` + `doc_metadata.pkl`
+(the same MiniLM vectors), so the seed demo data is the same in both versions.

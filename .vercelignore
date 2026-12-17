@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+app.py
+.streamlit/
+Screenshots/
+faiss_index.index
+doc_metadata.pkl
+index_builder.py
+req.txt
+setup_run.md

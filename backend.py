@@ -5,18 +5,21 @@ Serves a REST + Server-Sent-Events API for the browser frontend. The RAG
 pipeline is the same as the local version, with every heavy dependency swapped
 for a hosted service so it fits in a serverless function:
 
-    embeddings   all-MiniLM-L6-v2 via the Hugging Face Inference API (384-d)
+    embeddings   all-MiniLM-L6-v2 via the Hugging Face Inference API, or
+                 OpenAI text-embedding-3-small truncated to 384-d
     vector store numpy brute-force L2 search (same maths as faiss.IndexFlatL2),
                  persisted in Upstash Redis when configured
-    LLM          Groq (OpenAI-compatible chat completions, streamed)
+    LLM          OpenAI and/or Groq (OpenAI-compatible chat completions, streamed)
 
-Environment variables:
-    GROQ_API_KEY                         required
-    HF_TOKEN                             required (free "read" token)
+Environment variables (set at least one LLM key):
+    OPENAI_API_KEY                       OpenAI chat models (+ embeddings if no HF_TOKEN)
+    GROQ_API_KEY                         Groq chat models
+    HF_TOKEN                             optional — MiniLM embeddings via Hugging Face;
+                                         takes precedence over OpenAI embeddings
     KV_REST_API_URL / KV_REST_API_TOKEN  optional — Upstash Redis for persistent
       (or UPSTASH_REDIS_REST_URL/_TOKEN)  uploads; without it uploads live only in
                                          memory and vanish on cold start
-    GROQ_MODELS                          optional, comma-separated model ids
+    OPENAI_MODELS / GROQ_MODELS          optional, comma-separated model ids
     MAX_CHUNKS                           optional cap on stored chunks (default 2000)
 
 Run locally:
@@ -66,44 +69,77 @@ TOP_K = 3
 MAX_UPLOAD_BYTES = 4 * 1024 * 1024  # Vercel rejects request bodies over 4.5 MB
 MAX_CHUNKS = int(os.environ.get("MAX_CHUNKS", "2000"))
 
-GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
-GROQ_API_URL = "https://api.groq.com/openai/v1"
-AVAILABLE_MODELS = [
-    m.strip()
-    for m in os.environ.get(
-        "GROQ_MODELS", "llama-3.3-70b-versatile,llama-3.1-8b-instant"
-    ).split(",")
-    if m.strip()
-]
+
+def _model_list(var: str, default: str) -> list[str]:
+    return [m.strip() for m in os.environ.get(var, default).split(",") if m.strip()]
+
+
+# Chat providers — both speak the OpenAI chat-completions protocol.
+PROVIDERS = {
+    name: cfg
+    for name, cfg in {
+        "openai": {
+            "url": "https://api.openai.com/v1",
+            "key": os.environ.get("OPENAI_API_KEY", ""),
+            "models": _model_list("OPENAI_MODELS", "gpt-4.1-mini,gpt-4o-mini"),
+        },
+        "groq": {
+            "url": "https://api.groq.com/openai/v1",
+            "key": os.environ.get("GROQ_API_KEY", ""),
+            "models": _model_list("GROQ_MODELS", "llama-3.3-70b-versatile,llama-3.1-8b-instant"),
+        },
+    }.items()
+    if cfg["key"]
+}
+AVAILABLE_MODELS = [m for cfg in PROVIDERS.values() for m in cfg["models"]]
+
+
+def provider_for(model: str) -> dict | None:
+    return next((cfg for cfg in PROVIDERS.values() if model in cfg["models"]), None)
+
 
 HF_TOKEN = os.environ.get("HF_TOKEN", "")
 HF_EMBED_URL = (
     "https://router.huggingface.co/hf-inference/models/"
     "sentence-transformers/all-MiniLM-L6-v2/pipeline/feature-extraction"
 )
+OPENAI_EMBED_MODEL = "text-embedding-3-small"
+# HF MiniLM wins when both are configured, since the bundled seed vectors are MiniLM.
+EMBED_PROVIDER = "hf" if HF_TOKEN else ("openai" if "openai" in PROVIDERS else "")
 
 REDIS_URL = os.environ.get("KV_REST_API_URL") or os.environ.get("UPSTASH_REDIS_REST_URL", "")
 REDIS_TOKEN = os.environ.get("KV_REST_API_TOKEN") or os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
-REDIS_KEY = "vectormind:chunks"
+# Namespaced by embedding provider: vectors from different models aren't comparable.
+REDIS_KEY = f"vectormind:chunks:{EMBED_PROVIDER or 'none'}"
 
 
 # --------------------------------------------------------------------------- #
-# Embeddings (Hugging Face Inference API)
+# Embeddings (Hugging Face Inference API or OpenAI)
 # --------------------------------------------------------------------------- #
 def embed(texts: list[str], batch_size: int = 32) -> np.ndarray:
-    if not HF_TOKEN:
-        raise RuntimeError("HF_TOKEN is not set.")
+    if not EMBED_PROVIDER:
+        raise RuntimeError("No embedding provider: set HF_TOKEN or OPENAI_API_KEY.")
     out = []
     for i in range(0, len(texts), batch_size):
-        res = requests.post(
-            HF_EMBED_URL,
-            headers={"Authorization": f"Bearer {HF_TOKEN}"},
-            json={"inputs": texts[i : i + batch_size]},
-            timeout=60,
-        )
+        batch = texts[i : i + batch_size]
+        if EMBED_PROVIDER == "hf":
+            res = requests.post(
+                HF_EMBED_URL,
+                headers={"Authorization": f"Bearer {HF_TOKEN}"},
+                json={"inputs": batch},
+                timeout=60,
+            )
+        else:
+            res = requests.post(
+                f"{PROVIDERS['openai']['url']}/embeddings",
+                headers={"Authorization": f"Bearer {PROVIDERS['openai']['key']}"},
+                json={"model": OPENAI_EMBED_MODEL, "input": batch, "dimensions": EMBEDDING_DIM},
+                timeout=60,
+            )
         if res.status_code != 200:
             raise RuntimeError(f"Embedding API error {res.status_code}: {res.text[:200]}")
-        out.extend(res.json())
+        body = res.json()
+        out.extend(body if EMBED_PROVIDER == "hf" else [d["embedding"] for d in body["data"]])
     vectors = np.asarray(out, dtype="float32")
     # Match SentenceTransformer's normalised output (the seed vectors are unit-length).
     norms = np.linalg.norm(vectors, axis=1, keepdims=True)
@@ -130,9 +166,12 @@ class VectorStore:
     def __init__(self) -> None:
         seed = json.loads(SEED_PATH.read_text(encoding="utf-8")) if SEED_PATH.exists() else []
         self.seed_docs = [s["text"] for s in seed]
-        self.seed_vecs = np.asarray(
-            [s["vector"] for s in seed], dtype="float32"
-        ).reshape(-1, EMBEDDING_DIM)
+        # Bundled seed vectors are MiniLM; other providers re-embed the seed texts lazily.
+        self._seed_vecs = (
+            np.asarray([s["vector"] for s in seed], dtype="float32").reshape(-1, EMBEDDING_DIM)
+            if EMBED_PROVIDER == "hf"
+            else None
+        )
         self.persistent = bool(REDIS_URL and REDIS_TOKEN)
         # Uploaded chunks, cached in-process. With Redis we re-sync whenever
         # another instance has appended (detected via LLEN).
@@ -151,6 +190,15 @@ class VectorStore:
         self._vecs = np.asarray(
             [it["v"] for it in items], dtype="float32"
         ).reshape(-1, EMBEDDING_DIM)
+
+    @property
+    def seed_vecs(self) -> np.ndarray:
+        if self._seed_vecs is None:
+            self._seed_vecs = (
+                embed(self.seed_docs) if self.seed_docs
+                else np.zeros((0, EMBEDDING_DIM), dtype="float32")
+            )
+        return self._seed_vecs
 
     def all(self) -> tuple[list[str], np.ndarray]:
         self._sync()
@@ -252,20 +300,23 @@ def build_prompt(query: str, hits: list[dict], safe_prompt: bool) -> str:
 
 
 # --------------------------------------------------------------------------- #
-# Groq helpers
+# LLM provider helpers
 # --------------------------------------------------------------------------- #
-def get_groq_models() -> list[str]:
-    if not GROQ_API_KEY:
-        return []
-    try:
-        res = requests.get(
-            f"{GROQ_API_URL}/models",
-            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-            timeout=5,
-        )
-        return [m["id"] for m in res.json().get("data", [])] if res.ok else []
-    except requests.RequestException:
-        return []
+def get_served_models() -> set[str]:
+    """Model ids each configured provider actually serves to this key."""
+    served: set[str] = set()
+    for cfg in PROVIDERS.values():
+        try:
+            res = requests.get(
+                f"{cfg['url']}/models",
+                headers={"Authorization": f"Bearer {cfg['key']}"},
+                timeout=5,
+            )
+            if res.ok:
+                served.update(m["id"] for m in res.json().get("data", []))
+        except requests.RequestException:
+            pass
+    return served
 
 
 # --------------------------------------------------------------------------- #
@@ -276,7 +327,7 @@ app = FastAPI(title="VectorMind-AI", version="3.0")
 
 @app.get("/api/health")
 def health() -> JSONResponse:
-    served = get_groq_models()
+    served = get_served_models()
     try:
         docs, _ = store.all()
         n = len(docs)
@@ -284,7 +335,7 @@ def health() -> JSONResponse:
         n = len(store.seed_docs)
     return JSONResponse(
         {
-            "llm_ready": bool(served) and bool(HF_TOKEN),
+            "llm_ready": bool(served) and bool(EMBED_PROVIDER),
             "persistent": store.persistent,
             "models": [{"name": m, "available": m in served} for m in AVAILABLE_MODELS],
             "chunks": n,
@@ -295,7 +346,10 @@ def health() -> JSONResponse:
 
 @app.get("/api/points")
 def points() -> JSONResponse:
-    return JSONResponse({"points": project_index_to_3d()})
+    try:
+        return JSONResponse({"points": project_index_to_3d()})
+    except (RuntimeError, requests.RequestException) as exc:
+        return JSONResponse({"points": [], "error": str(exc)}, status_code=502)
 
 
 @app.post("/api/upload")
@@ -342,7 +396,7 @@ def ask(
       event: done   -> {}
       event: error  -> {"message": "..."}
     """
-    model = model or AVAILABLE_MODELS[0]
+    model = model or (AVAILABLE_MODELS[0] if AVAILABLE_MODELS else "")
 
     def sse(event: str, payload: dict) -> str:
         return f"event: {event}\ndata: {json.dumps(payload)}\n\n"
@@ -365,18 +419,18 @@ def ask(
                 "safe_prompt": safe_prompt,
             },
         )
-        if model not in AVAILABLE_MODELS:
-            yield sse("error", {"message": f"Model '{model}' is not enabled."})
-            yield sse("done", {})
-            return
-        if not GROQ_API_KEY:
-            yield sse("error", {"message": "GROQ_API_KEY is not set on the server."})
+        provider = provider_for(model)
+        if provider is None:
+            yield sse("error", {"message": (
+                f"Model '{model}' is not enabled." if PROVIDERS
+                else "No LLM key set on the server (OPENAI_API_KEY or GROQ_API_KEY)."
+            )})
             yield sse("done", {})
             return
         try:
             with requests.post(
-                f"{GROQ_API_URL}/chat/completions",
-                headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+                f"{provider['url']}/chat/completions",
+                headers={"Authorization": f"Bearer {provider['key']}"},
                 json={
                     "model": model,
                     "messages": [{"role": "user", "content": build_prompt(query, hits, safe_prompt)}],
@@ -386,7 +440,7 @@ def ask(
                 timeout=120,
             ) as resp:
                 if resp.status_code != 200:
-                    yield sse("error", {"message": f"Groq error {resp.status_code}: {resp.text[:200]}"})
+                    yield sse("error", {"message": f"LLM API error {resp.status_code}: {resp.text[:200]}"})
                     yield sse("done", {})
                     return
                 for line in resp.iter_lines(decode_unicode=True):
@@ -395,12 +449,13 @@ def ask(
                     data = line[5:].strip()
                     if data == "[DONE]":
                         break
-                    delta = json.loads(data)["choices"][0].get("delta", {})
+                    choices = json.loads(data).get("choices") or [{}]
+                    delta = choices[0].get("delta") or {}
                     piece = delta.get("content")
                     if piece:
                         yield sse("token", {"text": piece})
         except requests.RequestException as exc:
-            yield sse("error", {"message": f"Error contacting Groq: {exc}"})
+            yield sse("error", {"message": f"Error contacting LLM API: {exc}"})
         yield sse("done", {})
 
     return StreamingResponse(
@@ -434,9 +489,10 @@ if __name__ == "__main__":
             print(f"[VectorMind] Port {candidate} is in use — trying {candidate + 1} …")
         raise SystemExit(f"[VectorMind] No free port in {preferred}–{preferred + tries - 1}.")
 
-    for var in ("GROQ_API_KEY", "HF_TOKEN"):
-        if not os.environ.get(var):
-            print(f"[VectorMind] WARNING: {var} is not set (add it to .env).")
+    if not PROVIDERS:
+        print("[VectorMind] WARNING: set OPENAI_API_KEY or GROQ_API_KEY in .env.")
+    if not EMBED_PROVIDER:
+        print("[VectorMind] WARNING: set HF_TOKEN or OPENAI_API_KEY in .env for embeddings.")
     host = "127.0.0.1"
     port = find_free_port(int(os.environ.get("PORT", "8000")), host)
     print(f"\n[VectorMind]  ->  Open  http://localhost:{port}\n")

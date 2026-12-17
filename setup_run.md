@@ -22,12 +22,18 @@ HF Inference API (all-MiniLM-L6-v2) · numpy L2 search · Upstash Redis · Groq
 
 ---
 
-## 1. Get API keys (both free)
+## 1. Get API keys
 
-| Key | Where |
-|-----|-------|
-| `GROQ_API_KEY` | https://console.groq.com/keys |
-| `HF_TOKEN` | https://huggingface.co/settings/tokens. Create a **Read** token (or a fine-grained one with *Make calls to Inference Providers*). |
+Set **at least one LLM key**. OpenAI on its own covers both chat and embeddings.
+
+| Key | Where | Purpose |
+|-----|-------|---------|
+| `OPENAI_API_KEY` | https://platform.openai.com/api-keys | Chat (`gpt-4.1-mini`, `gpt-4o-mini`) + embeddings |
+| `GROQ_API_KEY` | https://console.groq.com/keys (free) | Chat (Llama models) |
+| `HF_TOKEN` | https://huggingface.co/settings/tokens (free, **Read**) | Optional: MiniLM embeddings. Takes precedence over OpenAI embeddings |
+
+Never put real keys in `.env.example`. That file is committed. Use `.env`
+locally (git-ignored) and Vercel environment variables in production.
 
 ---
 
@@ -36,7 +42,7 @@ HF Inference API (all-MiniLM-L6-v2) · numpy L2 search · Upstash Redis · Groq
 1. Push this repo to GitHub.
 2. Go to https://vercel.com/new and **import the repo**. Leave the Framework
    Preset as **Other**. No build command is needed.
-3. Under **Environment Variables**, add `GROQ_API_KEY` and `HF_TOKEN`.
+3. Under **Environment Variables**, add `OPENAI_API_KEY` (and/or `GROQ_API_KEY`, `HF_TOKEN`).
 4. Click **Deploy**.
 5. **(Recommended) Persistent uploads:** in the project go to **Storage → Create
    Database → Upstash for Redis** and connect it to the project. That sets
@@ -48,8 +54,7 @@ Or use the CLI:
 ```bash
 npm i -g vercel
 vercel                # first run links the project
-vercel env add GROQ_API_KEY
-vercel env add HF_TOKEN
+vercel env add OPENAI_API_KEY
 vercel --prod
 ```
 

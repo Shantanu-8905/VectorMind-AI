@@ -68,7 +68,7 @@ def _load_dotenv() -> None:
 _load_dotenv()
 
 EMBEDDING_DIM = 384
-TOP_K = 3
+TOP_K = 5
 MAX_UPLOAD_BYTES = 4 * 1024 * 1024  # Vercel rejects request bodies over 4.5 MB
 MAX_CHUNKS = int(os.environ.get("MAX_CHUNKS", "2000"))
 # Per-upload cap keeps embedding well inside Vercel's 60 s function limit.
@@ -205,14 +205,17 @@ def _redis_tcp(commands: tuple[list, ...]) -> list:
         raise RuntimeError(f"Redis error: {exc}") from exc
 
 
-def _encode_row(text: str, vector: np.ndarray) -> str:
+DEFAULT_SOURCE = "Uploaded document"  # rows stored before sources were tracked
+
+
+def _encode_row(text: str, vector: np.ndarray, source: str) -> str:
     v = base64.b64encode(np.asarray(vector, dtype="<f4").tobytes()).decode("ascii")
-    return json.dumps({"t": text, "v": v})
+    return json.dumps({"t": text, "v": v, "s": source})
 
 
-def _decode_row(row: str) -> tuple[str, np.ndarray]:
+def _decode_row(row: str) -> tuple[str, np.ndarray, str]:
     item = json.loads(row)
-    return item["t"], np.frombuffer(base64.b64decode(item["v"]), dtype="<f4")
+    return item["t"], np.frombuffer(base64.b64decode(item["v"]), dtype="<f4"), item.get("s", DEFAULT_SOURCE)
 
 
 class VectorStore:
@@ -230,6 +233,7 @@ class VectorStore:
         # version counter moves (any instance's add bumps it, even when eviction
         # keeps the list length unchanged).
         self._docs: list[str] = []
+        self._srcs: list[str] = []
         self._vecs = np.zeros((0, EMBEDDING_DIM), dtype="float32")
         self._ver: str | None = None
 
@@ -244,9 +248,10 @@ class VectorStore:
             for i in range(0, length, REDIS_BATCH)
         ]) if length else []
         rows = [_decode_row(r) for page in pages for r in page]
-        self._docs = [t for t, _ in rows]
+        self._docs = [t for t, _, _ in rows]
+        self._srcs = [s for _, _, s in rows]
         self._vecs = (
-            np.vstack([v for _, v in rows]) if rows
+            np.vstack([v for _, v, _ in rows]) if rows
             else np.zeros((0, EMBEDDING_DIM), dtype="float32")
         )
         self._ver = ver
@@ -264,16 +269,21 @@ class VectorStore:
         self._sync()
         return self.seed_docs + self._docs, np.vstack([self.seed_vecs, self._vecs])
 
-    def add(self, texts: list[str], vectors: np.ndarray) -> None:
+    def sources(self) -> list[str]:
+        """Source file per chunk, aligned with all(); call after all()."""
+        return ["Sample data"] * len(self.seed_docs) + self._srcs
+
+    def add(self, texts: list[str], vectors: np.ndarray, source: str = DEFAULT_SOURCE) -> None:
         """Append chunks; once MAX_CHUNKS is reached the oldest uploads are evicted."""
         if self.persistent:
-            rows = [_encode_row(t, v) for t, v in zip(texts, vectors)]
+            rows = [_encode_row(t, v, source) for t, v in zip(texts, vectors)]
             for i in range(0, len(rows), REDIS_BATCH):
                 _redis(["RPUSH", REDIS_KEY, *rows[i : i + REDIS_BATCH]])
             _redis(["LTRIM", REDIS_KEY, str(-MAX_CHUNKS), "-1"], ["INCR", REDIS_VER_KEY])
             self._ver = None  # force a re-read on next access
             return
         self._docs = (self._docs + texts)[-MAX_CHUNKS:]
+        self._srcs = (self._srcs + [source] * len(texts))[-MAX_CHUNKS:]
         self._vecs = np.vstack([self._vecs, vectors])[-MAX_CHUNKS:]
 
 
@@ -302,12 +312,16 @@ def extract_text_from_pdf(data: bytes) -> str:
 def search(query: str, k: int = TOP_K) -> list[dict]:
     """Return the top-k chunks with their ids and squared-L2 distances."""
     docs, vecs = store.all()
+    srcs = store.sources()
     if len(docs) == 0:
         return []
     q = embed([query])[0]
     dists = ((vecs - q) ** 2).sum(axis=1)
     ids = np.argsort(dists)[: min(k, len(docs))]
-    return [{"id": int(i), "text": docs[i], "distance": float(dists[i])} for i in ids]
+    return [
+        {"id": int(i), "text": docs[i], "source": srcs[i], "distance": float(dists[i])}
+        for i in ids
+    ]
 
 
 def project_index_to_3d() -> list[dict]:
@@ -345,17 +359,68 @@ def project_index_to_3d() -> list[dict]:
     ]
 
 
-def build_prompt(query: str, hits: list[dict], safe_prompt: bool) -> str:
-    if safe_prompt or not hits:
-        return (
-            "You are a helpful assistant. Use your general knowledge.\n\n"
-            f"Question: {query}\n\nAnswer:"
-        )
-    context = "\n".join(h["text"] for h in hits[:TOP_K])
-    return (
-        "Answer using the following context. If insufficient, use general "
-        f"knowledge.\n\nContext:\n{context}\n\nQuestion: {query}\n\nAnswer:"
-    )
+GROUNDED_SYSTEM = (
+    "You are VectorMind, an assistant that answers questions about the user's "
+    "uploaded documents. Base your answer on the numbered context passages. "
+    "Cite the passages you use inline with bracketed numbers like [1] or [2] "
+    "placed after the claim; don't refer to 'passage N' in prose. Use Markdown "
+    "lists for multi-part answers. Each passage is labelled "
+    "with its source file; when the user refers to a document (e.g. 'the JD', "
+    "'my resume'), use passages from the matching file. If the passages don't "
+    "contain the answer, say so plainly instead of guessing; you may then add "
+    "general knowledge, clearly labelled as such. Use the conversation history "
+    "to resolve follow-up questions."
+)
+GENERAL_SYSTEM = "You are VectorMind, a helpful assistant. Answer from general knowledge."
+MAX_HISTORY_MESSAGES = 8
+MAX_HISTORY_CHARS = 2000
+
+
+def parse_history(raw: str) -> list[dict]:
+    """Validate client-sent history: recent user/assistant turns, size-capped."""
+    try:
+        items = json.loads(raw) if raw else []
+    except ValueError:
+        return []
+    if not isinstance(items, list):
+        return []
+    history = [
+        {"role": m["role"], "content": m["content"][:MAX_HISTORY_CHARS]}
+        for m in items
+        if isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str)
+    ]
+    return history[-MAX_HISTORY_MESSAGES:]
+
+
+RELATIVE_CUTOFF = 0.6  # keep passages scoring at least 60% of the best match
+
+
+def relevant(hits: list[dict]) -> list[dict]:
+    """Drop passages far weaker than the best match, so unrelated chunks don't pad the context."""
+    if not hits:
+        return hits
+    sim = lambda h: 1 - h["distance"] / 2  # squared L2 on unit vectors → cosine
+    best = sim(hits[0])
+    return [h for h in hits if sim(h) >= best * RELATIVE_CUTOFF]
+
+
+def retrieval_query(query: str, history: list[dict]) -> str:
+    """Fold the previous question in so short follow-ups ("and for the same?") still retrieve."""
+    last_user = next((m["content"] for m in reversed(history) if m["role"] == "user"), "")
+    return f"{last_user}\n{query}" if last_user else query
+
+
+def build_messages(query: str, hits: list[dict], safe_prompt: bool, history: list[dict]) -> list[dict]:
+    if safe_prompt:
+        return [{"role": "system", "content": GENERAL_SYSTEM}, *history, {"role": "user", "content": query}]
+    context = "\n\n".join(
+        f"[{n}] (source: {h.get('source', DEFAULT_SOURCE)})\n{h['text']}" for n, h in enumerate(hits, 1)
+    ) or "(no passages found)"
+    return [
+        {"role": "system", "content": GROUNDED_SYSTEM},
+        *history,
+        {"role": "user", "content": f"Context passages:\n{context}\n\nQuestion: {query}"},
+    ]
 
 
 # --------------------------------------------------------------------------- #
@@ -450,7 +515,10 @@ async def upload(file: UploadFile = File(...)) -> JSONResponse:
         )
 
     try:
-        store.add(chunks, embed(chunks))
+        # Embed with the file name so queries like "the JD" match the right document.
+        source = (file.filename or DEFAULT_SOURCE).strip()[:120]
+        title = source.rsplit(".", 1)[0]
+        store.add(chunks, embed([f"{title}\n{c}" for c in chunks]), source)
     except (RuntimeError, requests.RequestException) as exc:
         return JSONResponse({"error": str(exc)}, status_code=502)
 
@@ -469,6 +537,7 @@ def ask(
     query: str = Form(...),
     model: str = Form(""),
     safe_prompt: bool = Form(False),
+    history: str = Form(""),
 ) -> StreamingResponse:
     """
     Stream the answer as Server-Sent Events.
@@ -480,13 +549,14 @@ def ask(
       event: error  -> {"message": "..."}
     """
     model = model or (AVAILABLE_MODELS[0] if AVAILABLE_MODELS else "")
+    turns = parse_history(history)
 
     def sse(event: str, payload: dict) -> str:
         return f"event: {event}\ndata: {json.dumps(payload)}\n\n"
 
     def stream():
         try:
-            hits = [] if safe_prompt else search(query, TOP_K)
+            hits = [] if safe_prompt else relevant(search(retrieval_query(query, turns), TOP_K))
         except (RuntimeError, requests.RequestException) as exc:
             yield sse("meta", {"context": [], "ids": [], "model": model, "safe_prompt": safe_prompt})
             yield sse("error", {"message": f"Retrieval failed: {exc}"})
@@ -516,7 +586,7 @@ def ask(
                 headers={"Authorization": f"Bearer {provider['key']}"},
                 json={
                     "model": model,
-                    "messages": [{"role": "user", "content": build_prompt(query, hits, safe_prompt)}],
+                    "messages": build_messages(query, hits, safe_prompt, turns),
                     "stream": True,
                 },
                 stream=True,

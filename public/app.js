@@ -43,6 +43,7 @@ let busy = false;
 let controller = null;        // AbortController for the in-flight answer
 let uploadsEnabled = true;
 let activeCite = null;
+let history = [];             // [{role, content}] sent with each question for follow-ups
 
 // ===========================================================================
 // Theme
@@ -447,9 +448,16 @@ el.model.addEventListener("change", () => { store.set("vm-model", el.model.value
 function syncMode() {
   el.modeChip.textContent = el.useKb.checked ? "Knowledge base" : "General knowledge";
   el.modeChip.classList.toggle("off", !el.useKb.checked);
+  store.set("vm-use-kb", el.useKb.checked ? "1" : "0");
 }
+// Set explicitly so the browser's form-state restore can't silently turn grounding off.
+el.useKb.checked = store.get("vm-use-kb") !== "0";
 el.useKb.addEventListener("change", syncMode);
-el.modeChip.addEventListener("click", () => { el.useKb.checked = !el.useKb.checked; syncMode(); });
+el.modeChip.addEventListener("click", () => {
+  el.useKb.checked = !el.useKb.checked;
+  syncMode();
+  toast(el.useKb.checked ? "Answers will use your documents" : "Answers will use general knowledge only", "info", 2600);
+});
 
 // ===========================================================================
 // Uploads
@@ -462,7 +470,7 @@ function addDocRow(file) {
   const li = document.createElement("li");
   li.className = "doc busy";
   li.innerHTML = `<span class="doc-icon ${ext === "pdf" ? "pdf" : "txt"}">${ext === "pdf" ? "PDF" : "TXT"}</span>
-    <span><span class="doc-name"></span><span class="doc-meta">Embedding…</span></span>
+    <span class="doc-body"><span class="doc-name"></span><span class="doc-meta">Embedding…</span></span>
     <span class="doc-state"><span class="spinner" aria-label="Processing"></span></span>`;
   li.querySelector(".doc-name").textContent = file.name;
   li.querySelector(".doc-name").title = file.name;
@@ -513,7 +521,8 @@ function inlineMd(s) {
     return part
       .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
       .replace(/(^|[^*\w])\*([^*\s][^*\n]*?)\*(?!\w)/g, "$1<em>$2</em>")
-      .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+      .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
+      .replace(/\[(\d{1,2})\](?!\()/g, '<button type="button" class="ref" data-n="$1">$1</button>');
   }).join("");
 }
 const BLOCK_START = /^\s*(```|#{1,4}\s|[-*+]\s|\d+[.)]\s|>\s?|(---|\*\*\*)\s*$)/;
@@ -605,7 +614,7 @@ function renderSources(context, focusIndex = -1) {
     const card = document.createElement("div");
     card.className = "source";
     card.id = `src-${n}`;
-    card.innerHTML = `<div class="src-head"><span class="cite-n">${n + 1}</span><span class="src-id">chunk #${c.id}</span>
+    card.innerHTML = `<div class="src-head"><span class="cite-n">${n + 1}</span><span class="src-id" title="chunk #${c.id}">${esc(c.source || "chunk #" + c.id)}</span>
       <span class="src-score" title="Cosine similarity (squared L2 distance ${c.distance.toFixed(3)})"><span class="meter"><span style="width:${Math.round(sim * 100)}%"></span></span>${sim.toFixed(2)}</span></div>
       <div class="src-text clamped"></div>`;
     const text = card.querySelector(".src-text");
@@ -626,6 +635,14 @@ function renderSources(context, focusIndex = -1) {
   }
 }
 
+function showSource(chip, context, n) {
+  if (activeCite) activeCite.classList.remove("active");
+  activeCite = chip; chip?.classList.add("active");
+  renderSources(context, n);
+  if (!busy) setHi(context.map((x) => x.id));
+  if (!inspectorIsOpen()) setInspector(true);
+}
+
 function finalizeAssistant(msg, answer, context, { stopped = false, error = null } = {}) {
   msg.answer.innerHTML = answer ? renderMarkdown(answer) : "";
   if (error) {
@@ -644,15 +661,15 @@ function finalizeAssistant(msg, answer, context, { stopped = false, error = null
     const b = document.createElement("button");
     b.type = "button"; b.className = "cite"; b.title = c.text;
     b.innerHTML = `<span class="cite-n">${n + 1}</span><span class="cite-t"></span>`;
-    b.querySelector(".cite-t").textContent = c.text;
-    b.addEventListener("click", () => {
-      if (activeCite) activeCite.classList.remove("active");
-      activeCite = b; b.classList.add("active");
-      renderSources(context, n);
-      if (!busy) setHi(context.map((x) => x.id));
-      if (!inspectorIsOpen()) setInspector(true);
-    });
+    b.querySelector(".cite-t").textContent = c.source && c.source !== "Sample data" ? c.source : c.text;
+    b.addEventListener("click", () => showSource(b, context, n));
     foot.appendChild(b);
+  });
+  // Inline [n] markers in the answer jump to the same passage.
+  msg.answer.querySelectorAll(".ref").forEach((r) => {
+    const n = Number(r.dataset.n) - 1;
+    if (context && context[n]) r.addEventListener("click", () => showSource(foot.children[n], context, n));
+    else r.replaceWith(document.createTextNode(`[${n + 1}]`));
   });
   if (answer) {
     const spacer = document.createElement("span"); spacer.className = "foot-spacer"; foot.appendChild(spacer);
@@ -684,13 +701,14 @@ async function ask(text) {
   if (el.title.textContent === "New conversation") el.title.textContent = text.length > 70 ? text.slice(0, 70) + "…" : text;
   addUser(text);
   const useKb = el.useKb.checked;
-  const msg = addAssistant(el.model.value);
+  const msg = addAssistant(el.model.value + (useKb ? "" : " · general knowledge"));
   if (!useKb) msg.thinkingText.textContent = "Thinking…";
 
   const fd = new FormData();
   fd.append("query", text);
   fd.append("model", el.model.value || "");
   fd.append("safe_prompt", useKb ? "false" : "true");
+  fd.append("history", JSON.stringify(history.slice(-8)));
 
   controller = new AbortController();
   let answer = "", context = [], matchedIds = [], revealReady = false, cinematic = null, error = null, stopped = false;
@@ -751,6 +769,7 @@ async function ask(text) {
     finished = true;
     if (frame) cancelAnimationFrame(frame);
     finalizeAssistant(msg, answer, context, { stopped, error });
+    if (answer && !error) history.push({ role: "user", content: text }, { role: "assistant", content: answer });
     controller = null;
     if (cinematic) await cinematic.catch(() => {});
     await release(matchedIds);
@@ -765,6 +784,7 @@ function newConversation() {
   el.welcome.hidden = false;
   el.title.textContent = "New conversation";
   activeCite = null;
+  history = [];
   el.sourcesCount.textContent = "";
   el.sources.innerHTML = `<p class="sources-empty">Passages used to answer your question will appear here.</p>`;
   setSidebar(false);

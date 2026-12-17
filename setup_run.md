@@ -113,3 +113,16 @@ python -m streamlit run app.py
 ```
 `seed_index.json` was exported from `faiss_index.index` + `doc_metadata.pkl`
 (the same MiniLM vectors), so the seed demo data is the same in both versions.
+
+---
+
+## 6. Testing
+
+```bash
+pip install -r requirements.txt -r requirements-dev.txt
+python -m pytest -q          # 31 offline backend tests (LLM, embeddings, Redis are faked)
+```
+The suite covers provider routing, upload validation and limits, Redis
+persistence, eviction and error handling, SSE streaming (including UTF-8 and
+upstream errors), and static file serving. `tests/` isn't deployed (see
+`.vercelignore`).

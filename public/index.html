@@ -2,12 +2,22 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>VectorMind — Retrieval Console</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>VectorMind — Document Q&amp;A</title>
+  <meta name="description" content="Ask questions about your documents. VectorMind retrieves the most relevant passages and streams a cited, grounded answer." />
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#0b0d12" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="VectorMind — Document Q&amp;A" />
+  <meta property="og:description" content="Retrieval-augmented answers from your own documents, with sources." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234f46e5'/%3E%3Cpath d='M16 6.5 24.5 11.4v9.2L16 25.5l-8.5-4.9v-9.2Z' fill='none' stroke='white' stroke-width='1.8'/%3E%3Ccircle cx='16' cy='16' r='2.6' fill='white'/%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;450;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/style.css" />
+  <script>
+    // Apply a saved theme before first paint to avoid a flash.
+    try { const t = localStorage.getItem("vm-theme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch {}
+  </script>
   <script type="importmap">
     {
       "imports": {
@@ -18,100 +28,164 @@
   </script>
 </head>
 <body>
-  <!-- ================= Sidebar ================= -->
-  <aside class="sidebar">
-    <div class="brand">
-      <span class="brand-mark">
-        <svg viewBox="0 0 32 32" width="20" height="20" aria-hidden="true">
-          <path d="M16 3 L27 9.3 V22.7 L16 29 L5 22.7 V9.3 Z" fill="none" stroke="currentColor" stroke-width="1.4"/>
-          <circle cx="16" cy="16" r="2.8" fill="currentColor"/>
-        </svg>
-      </span>
-      <span class="brand-name">VectorMind</span>
-    </div>
+  <a class="skip-link" href="#query">Skip to question box</a>
 
-    <div class="side-group">
-      <div class="side-label">Runtime</div>
-      <div class="runtime">
-        <span id="ollama-status" class="pill pill--down"><span class="pill-dot"></span><span class="pill-text">checking</span></span>
+  <div class="app">
+    <!-- ======================= Sidebar ======================= -->
+    <aside class="sidebar" id="sidebar" aria-label="Workspace">
+      <div class="sidebar-head">
+        <a class="brand" href="/" aria-label="VectorMind home">
+          <span class="brand-logo" aria-hidden="true">
+            <svg viewBox="0 0 32 32" width="18" height="18"><path d="M16 6.5 24.5 11.4v9.2L16 25.5l-8.5-4.9v-9.2Z" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="16" cy="16" r="2.6" fill="currentColor"/></svg>
+          </span>
+          <span class="brand-name">VectorMind</span>
+        </a>
+        <button class="icon-btn only-mobile" id="close-sidebar" type="button" aria-label="Close menu">
+          <svg viewBox="0 0 24 24" width="18" height="18"><path d="M6 6l12 12M18 6 6 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        </button>
       </div>
-      <div class="metrics">
-        <div class="metric"><span id="stat-vectors">—</span><label>Vectors</label></div>
-        <div class="metric"><span id="stat-chunks">—</span><label>Chunks</label></div>
-      </div>
-    </div>
 
-    <div class="side-group">
-      <div class="side-label">Model</div>
-      <div class="select"><select id="model-select"></select></div>
-      <label class="toggle">
-        <input type="checkbox" id="safe-mode" />
-        <span class="toggle-track"><span class="toggle-knob"></span></span>
-        <span class="toggle-copy">Safe prompt mode<em>Answer from general knowledge, skip retrieval</em></span>
-      </label>
-    </div>
-
-    <div class="side-group">
-      <div class="side-label">Knowledge base</div>
-      <label id="dropzone" class="dropzone" for="file-input">
-        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
-          <path d="M12 15V4M12 4l-3.5 3.5M12 4l3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-          <path d="M5 15v3.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
-        </svg>
-        <span class="dz-title">Add a document</span>
-        <span class="dz-sub">PDF or TXT · drop or browse</span>
-        <input id="file-input" type="file" accept=".pdf,.txt" hidden />
-      </label>
-      <div id="upload-msg" class="upload-msg" hidden></div>
-    </div>
-
-    <div class="side-foot">MiniLM-L6 · L2 search · Groq</div>
-  </aside>
-
-  <!-- ================= Conversation ================= -->
-  <main class="main">
-    <header class="topbar">
-      <div>
-        <h1>Ask your knowledge base</h1>
-        <p>Retrieval-augmented answers from your local model.</p>
-      </div>
-    </header>
-
-    <div id="chat" class="messages">
-      <div class="empty">
-        <p>Ask a question and VectorMind retrieves the nearest vectors, then streams a grounded answer. Matched vectors light up in the vector-space panel.</p>
-      </div>
-    </div>
-
-    <form id="ask-form" class="composer">
-      <textarea id="query" rows="1" placeholder="Ask something about your documents…" autocomplete="off"></textarea>
-      <button id="send" type="submit" aria-label="Send">
-        <svg viewBox="0 0 24 24" width="18" height="18"><path d="M5 12h13M13 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <button class="btn btn-secondary btn-block" id="new-chat" type="button">
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        New conversation
       </button>
-    </form>
-  </main>
 
-  <!-- ================= Inspector ================= -->
-  <aside class="inspector">
-    <section class="card viz-card">
-      <header class="card-head">
-        <span>Vector space</span>
-        <span id="viz-status" class="card-status">—</span>
+      <section class="side-section" aria-labelledby="model-heading">
+        <h2 class="side-heading" id="model-heading">Model</h2>
+        <div class="select-wrap">
+          <select id="model-select" aria-label="Language model"><option>Loading…</option></select>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="use-kb" checked />
+          <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+          <span class="switch-text">
+            <span class="switch-title">Use knowledge base</span>
+            <span class="switch-sub">Ground answers in your documents</span>
+          </span>
+        </label>
+      </section>
+
+      <section class="side-section" aria-labelledby="kb-heading">
+        <div class="side-heading-row">
+          <h2 class="side-heading" id="kb-heading">Knowledge base</h2>
+          <span class="count-badge" id="stat-chunks" title="Indexed text chunks">—</span>
+        </div>
+        <label class="dropzone" id="dropzone" for="file-input" tabindex="0">
+          <span class="dz-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18"><path d="M12 15V4m0 0L8.5 7.5M12 4l3.5 3.5M5 14v4.5a1.5 1.5 0 0 0 1.5 1.5h11a1.5 1.5 0 0 0 1.5-1.5V14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </span>
+          <span class="dz-title">Upload a document</span>
+          <span class="dz-sub">PDF or TXT, up to 4 MB</span>
+          <input id="file-input" type="file" accept=".pdf,.txt,application/pdf,text/plain" hidden />
+        </label>
+        <ul class="doc-list" id="doc-list" aria-label="Documents added this session"></ul>
+      </section>
+
+      <div class="sidebar-foot">
+        <div class="status" id="status" role="status">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span class="status-text">
+            <span class="status-title" id="status-title">Connecting…</span>
+            <span class="status-sub" id="status-sub">Checking services</span>
+          </span>
+        </div>
+        <button class="icon-btn" id="theme-toggle" type="button" aria-label="Toggle color theme" title="Toggle theme">
+          <svg class="icon-sun" viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 2.5v2M12 19.5v2M4.6 4.6l1.4 1.4M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
+        </button>
+      </div>
+    </aside>
+
+    <!-- ======================= Conversation ======================= -->
+    <main class="main">
+      <header class="topbar">
+        <button class="icon-btn only-mobile" id="open-sidebar" type="button" aria-label="Open menu">
+          <svg viewBox="0 0 24 24" width="19" height="19"><path d="M4 7h16M4 12h16M4 17h16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        </button>
+        <h1 class="topbar-title" id="thread-title">New conversation</h1>
+        <div class="topbar-actions">
+          <span class="model-chip" id="model-chip" hidden></span>
+          <button class="icon-btn" id="toggle-inspector" type="button" aria-label="Toggle sources panel" aria-controls="inspector" title="Sources &amp; vector space">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M14.5 4.5v15" stroke="currentColor" stroke-width="1.6"/></svg>
+          </button>
+        </div>
       </header>
-      <div class="viz-body">
-        <canvas id="scene"></canvas>
-        <div id="tooltip" class="tooltip" hidden></div>
-      </div>
-      <footer class="viz-foot">drag to orbit · hover a node to read it</footer>
-    </section>
 
-    <section class="card sources-card">
-      <header class="card-head"><span>Retrieved context</span></header>
-      <div id="sources" class="sources">
-        <div class="sources-empty">Sources for your last question appear here.</div>
+      <div class="thread" id="thread">
+        <div class="thread-inner" id="chat" aria-live="polite">
+          <section class="welcome" id="welcome">
+            <div class="welcome-logo" aria-hidden="true">
+              <svg viewBox="0 0 32 32" width="26" height="26"><path d="M16 6.5 24.5 11.4v9.2L16 25.5l-8.5-4.9v-9.2Z" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="16" cy="16" r="2.6" fill="currentColor"/></svg>
+            </div>
+            <h2 class="welcome-title">What would you like to know?</h2>
+            <p class="welcome-sub">Ask about the documents in the knowledge base. VectorMind finds the most relevant passages and answers with citations you can check.</p>
+            <div class="suggestions" id="suggestions">
+              <button class="suggestion" type="button"><span class="sg-title">Compare concepts</span><span class="sg-text">How is deep learning related to machine learning?</span></button>
+              <button class="suggestion" type="button"><span class="sg-title">Explain a topic</span><span class="sg-text">How do vector databases enable similarity search?</span></button>
+              <button class="suggestion" type="button"><span class="sg-title">Summarize</span><span class="sg-text">Summarize the key ideas in the knowledge base.</span></button>
+              <button class="suggestion" type="button"><span class="sg-title">Go deeper</span><span class="sg-text">What is natural language processing used for?</span></button>
+            </div>
+          </section>
+        </div>
       </div>
-    </section>
-  </aside>
+
+      <div class="composer-area">
+        <form class="composer" id="ask-form">
+          <label class="visually-hidden" for="query">Your question</label>
+          <textarea id="query" rows="1" placeholder="Ask a question about your documents…" autocomplete="off" maxlength="4000"></textarea>
+          <div class="composer-bar">
+            <div class="composer-left">
+              <button class="icon-btn" id="attach" type="button" aria-label="Upload a document" title="Upload a document">
+                <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="m20 11.5-7.8 7.8a5 5 0 0 1-7.1-7.1l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4l7.8-7.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </button>
+              <button class="mode-chip" id="mode-chip" type="button" title="Toggle knowledge-base grounding">Knowledge base</button>
+            </div>
+            <div class="composer-right">
+              <span class="kbd-hint"><kbd>Enter</kbd> to send · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line</span>
+              <button class="send-btn" id="send" type="submit" aria-label="Send question" disabled>
+                <svg class="icon-send" viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path d="M12 19V5m0 0-6 6m6-6 6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <svg class="icon-stop" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/></svg>
+              </button>
+            </div>
+          </div>
+        </form>
+        <p class="disclaimer">AI-generated answers can be wrong. Check important details against the cited sources.</p>
+      </div>
+    </main>
+
+    <!-- ======================= Inspector ======================= -->
+    <aside class="inspector" id="inspector" aria-label="Sources and vector space">
+      <div class="inspector-head">
+        <h2>Sources</h2>
+        <button class="icon-btn" id="close-inspector" type="button" aria-label="Close sources panel">
+          <svg viewBox="0 0 24 24" width="18" height="18"><path d="M6 6l12 12M18 6 6 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+
+      <section class="panel viz-panel" aria-label="Vector space">
+        <header class="panel-head">
+          <span>Vector space</span>
+          <span class="viz-status" id="viz-status">—</span>
+        </header>
+        <div class="viz-body">
+          <canvas id="scene" aria-label="3D projection of the document embeddings" role="img"></canvas>
+          <div class="tooltip" id="tooltip" hidden></div>
+        </div>
+        <footer class="panel-foot">Each point is a text chunk, projected to 3D. Drag to rotate · hover to read.</footer>
+      </section>
+
+      <section class="panel sources-panel" aria-label="Retrieved passages">
+        <header class="panel-head"><span>Retrieved passages</span><span id="sources-count"></span></header>
+        <div class="sources" id="sources">
+          <p class="sources-empty">Passages used to answer your question will appear here.</p>
+        </div>
+      </section>
+    </aside>
+
+    <div class="scrim" id="scrim" hidden></div>
+  </div>
+
+  <div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
 
   <script type="module" src="/app.js"></script>
 </body>

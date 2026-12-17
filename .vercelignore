@@ -10,3 +10,5 @@ doc_metadata.pkl
 index_builder.py
 req.txt
 setup_run.md
+tests/
+requirements-dev.txt

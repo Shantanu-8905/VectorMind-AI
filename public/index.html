@@ -105,7 +105,7 @@
         <h1 class="topbar-title" id="thread-title">New conversation</h1>
         <div class="topbar-actions">
           <span class="model-chip" id="model-chip" hidden></span>
-          <button class="icon-btn" id="toggle-inspector" type="button" aria-label="Toggle sources panel" aria-controls="inspector" title="Sources &amp; vector space">
+          <button class="icon-btn" id="toggle-inspector" type="button" aria-label="Toggle vector space panel" aria-controls="inspector" title="Vector space">
             <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M14.5 4.5v15" stroke="currentColor" stroke-width="1.6"/></svg>
           </button>
         </div>
@@ -149,36 +149,38 @@
             </div>
           </div>
         </form>
-        <p class="disclaimer">AI-generated answers can be wrong. Check important details against the cited sources.</p>
+        <p class="disclaimer">AI-generated answers can be wrong. Personal contact details are never shared.</p>
       </div>
     </main>
 
     <!-- ======================= Inspector ======================= -->
-    <aside class="inspector" id="inspector" aria-label="Sources and vector space">
+    <aside class="inspector" id="inspector" aria-label="Vector space">
       <div class="inspector-head">
-        <h2>Sources</h2>
-        <button class="icon-btn" id="close-inspector" type="button" aria-label="Close sources panel">
+        <h2>Vector space</h2>
+        <button class="icon-btn" id="close-inspector" type="button" aria-label="Close vector space panel">
           <svg viewBox="0 0 24 24" width="18" height="18"><path d="M6 6l12 12M18 6 6 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
         </button>
       </div>
 
-      <section class="panel viz-panel" aria-label="Vector space">
+      <section class="panel viz-panel" aria-label="Embedding map">
         <header class="panel-head">
-          <span>Vector space</span>
+          <span>Embedding map</span>
           <span class="viz-status" id="viz-status">—</span>
         </header>
         <div class="viz-body">
           <canvas id="scene" aria-label="3D projection of the document embeddings" role="img"></canvas>
           <div class="tooltip" id="tooltip" hidden></div>
         </div>
-        <footer class="panel-foot">Each point is a text chunk, projected to 3D. Drag to rotate · hover to read.</footer>
+        <footer class="panel-foot">Each point is a chunk of a document, projected to 3D. Points used for an answer light up. Drag to rotate · hover to see its source.</footer>
       </section>
 
-      <section class="panel sources-panel" aria-label="Retrieved passages">
-        <header class="panel-head"><span>Retrieved passages</span><span id="sources-count"></span></header>
-        <div class="sources" id="sources">
-          <p class="sources-empty">Passages used to answer your question will appear here.</p>
-        </div>
+      <section class="panel privacy-panel" aria-label="Privacy">
+        <header class="panel-head"><span>Privacy</span></header>
+        <ul class="privacy-list">
+          <li>Contact details (emails, phone numbers, profile links, ID numbers) are removed before documents are stored or shown to the model.</li>
+          <li>Answers are screened again before they reach you.</li>
+          <li>Document text is never sent to your browser; only file names are cited.</li>
+        </ul>
       </section>
     </aside>
 

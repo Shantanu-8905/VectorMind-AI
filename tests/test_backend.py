@@ -151,6 +151,112 @@ def test_points_projection_is_normalised(load_backend):
     pts = TestClient(b.app).get("/api/points").json()["points"]
     assert len(pts) == 6
     assert all(-1.0001 <= p[a] <= 1.0001 for p in pts for a in "xyz")
+    # Hover labels are file names, not chunk text.
+    assert {p["label"] for p in pts} == {"Sample data"}
+
+
+# --------------------------------------------------------------------------- #
+# Privacy guardrails
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(
+    "text,leak",
+    [
+        ("Email jane.doe+cv@gmail.com", "@"),
+        ("Phone +91 98765 43210", "98765"),
+        ("Call (022) 2345-6789", "2345"),
+        ("Mobile 9876543210", "9876543210"),
+        ("+1-415-555-0132", "555"),
+        ("linkedin.com/in/jane-doe", "linkedin"),
+        ("https://github.com/janedoe", "github"),
+        ("www.janedoe.dev/portfolio", "janedoe"),
+        ("PAN ABCDE1234F", "ABCDE"),
+        ("Aadhaar 1234 5678 9012", "5678"),
+        ("Card 4111 1111 1111 1111", "1111"),
+        ("Address: Flat 402, Green Meadows, Baner Road | Skills: React", "Meadows"),
+        ("Flat 402, Green Meadows, Baner Road, Pune 411045", "Meadows"),
+        ("Permanent address - 12 MG Road, Bengaluru\nSkills: Go", "MG Road"),
+        ("Lives in Pune 411045", "411045"),
+    ],
+)
+def test_redact_removes_contact_details(load_backend, text, leak):
+    b = load_backend(OPENAI_API_KEY="sk")
+    out = b.redact(text)
+    assert leak not in out and "removed]" in out
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["Worked 2019-2023 at Acme", "Salary 30-38 LPA", "B.Tech, 2020", "Next.js and Node.JS",
+     "Python 3.11", "99.9% uptime", "Version 1.2.3", "Q3 2024: 12,500 users",
+     "Location: Pune, India (hybrid)", "Skills: React | Address book app built in Vue"],
+)
+def test_redact_keeps_ordinary_text(load_backend, text):
+    b = load_backend(OPENAI_API_KEY="sk")
+    assert b.redact(text) == text
+
+
+def test_stream_redactor_catches_pii_split_across_tokens(load_backend):
+    b = load_backend(OPENAI_API_KEY="sk")
+    text = "Reach her at jane.doe@gmail.com or +91 98765 43210; profile linkedin.com/in/jane-doe. Thanks!"
+    for size in (1, 3, 7):
+        r = b.StreamRedactor()
+        out = "".join(r.feed(text[i : i + size]) for i in range(0, len(text), size)) + r.flush()
+        assert out == b.redact(text) and "98765" not in out and "@" not in out
+
+
+def test_verbatim_dump_is_cut_off(load_backend, monkeypatch):
+    b = load_backend(OPENAI_API_KEY="sk")
+    passage = " ".join(f"secretword{i}" for i in range(60))
+    b.store.add([passage], b.embed([passage]), "cv.txt")
+    dump = ("Sure, here it is: " + passage).split(" ")
+    lines = [("data: " + json.dumps({"choices": [{"delta": {"content": w + " "}}]})).encode() for w in dump]
+
+    monkeypatch.setattr(b, "relevant", lambda hits: [h for h in hits if h["source"] == "cv.txt"])
+    monkeypatch.setattr(b.requests, "post", lambda *a, **k: FakeStream(lines + [b"data: [DONE]"]))
+    r = TestClient(b.app).post("/api/ask", data={"query": passage, "model": "gpt-4o-mini"})
+    answer = "".join(d["text"] for e, d in sse_events(r.text) if e == "token")
+    assert "doesn't reproduce document text verbatim" in answer
+    assert sum(f"secretword{i}" in answer for i in range(60)) < 30  # most of the dump never left
+
+
+def test_verbatim_guard_allows_normal_answers(load_backend):
+    b = load_backend(OPENAI_API_KEY="sk")
+    g = b.VerbatimGuard(["Requirements: 5+ years of data engineering experience. Strong Python and SQL."])
+    assert not g.tripped("The role needs 5+ years of data engineering experience and strong Python and SQL.")
+
+
+def test_uploads_are_stored_redacted(load_backend):
+    b = load_backend(OPENAI_API_KEY="sk")
+    resume = ("JANE DOE jane@example.com +91 98765 43210 linkedin.com/in/janedoe " + "Python engineer " * 20).encode()
+    assert TestClient(b.app).post("/api/upload", files={"file": ("cv.txt", resume, "text/plain")}).status_code == 200
+    stored = " ".join(b.store._docs)
+    assert "jane@example.com" not in stored and "98765" not in stored and "linkedin" not in stored
+    assert "[email removed]" in stored
+
+
+def test_previously_stored_pii_is_redacted_at_retrieval(load_backend):
+    b = load_backend(OPENAI_API_KEY="sk")
+    legacy = "Contact: jane@example.com, +91 98765 43210"
+    b.store.add([legacy], b.embed([legacy]), "old-cv.pdf")  # bypasses upload-time redaction
+    hit = next(h for h in b.search(legacy, k=10) if h["source"] == "old-cv.pdf")
+    assert "@" not in hit["text"] and "98765" not in hit["text"]
+
+
+def test_answer_stream_is_redacted_and_prompt_has_privacy_rule(load_backend, monkeypatch):
+    b = load_backend(OPENAI_API_KEY="sk")
+    sent = {}
+    tokens = ["Her email is ", "jane.", "doe@", "gmail.com and phone +91 ", "98765 ", "43210."]
+    lines = [("data: " + json.dumps({"choices": [{"delta": {"content": t}}]})).encode() for t in tokens] + [b"data: [DONE]"]
+
+    def fake_post(url, json=None, **kw):
+        sent.update(json)
+        return FakeStream(lines)
+
+    monkeypatch.setattr(b.requests, "post", fake_post)
+    r = TestClient(b.app).post("/api/ask", data={"query": "contact?", "model": "gpt-4o-mini", "safe_prompt": "true"})
+    answer = "".join(d["text"] for e, d in sse_events(r.text) if e == "token")
+    assert answer == "Her email is [email removed] and phone [phone removed]."
+    assert "never reveal personal contact details" in sent["messages"][0]["content"]
 
 
 # --------------------------------------------------------------------------- #
@@ -293,6 +399,8 @@ def test_ask_streams_tokens_with_retrieved_context(load_backend, monkeypatch):
     events = ask(b, monkeypatch, lines)
     meta = events[0][1]
     assert events[0][0] == "meta" and 1 <= len(meta["context"]) <= b.TOP_K and len(meta["ids"]) == len(meta["context"])
+    # Only references reach the browser — never passage text.
+    assert all(set(c) == {"id", "source", "score"} for c in meta["context"])
     assert all(c["source"] == "Sample data" for c in meta["context"])
     assert "".join(d["text"] for e, d in events if e == "token") == "Deep learning — café 日本"
     assert events[-1][0] == "done"

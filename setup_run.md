@@ -126,3 +126,24 @@ The suite covers provider routing, upload validation and limits, Redis
 persistence, eviction and error handling, SSE streaming (including UTF-8 and
 upstream errors), and static file serving. `tests/` isn't deployed (see
 `.vercelignore`).
+
+---
+
+## 7. Privacy guardrails
+
+Contact details (emails, phone numbers, street addresses and PIN codes, profile
+links such as LinkedIn and GitHub, PAN, Aadhaar, SSN and card numbers) are
+removed in layers:
+
+1. **At upload.** Documents are redacted before they're chunked and stored.
+2. **At retrieval.** Chunks stored before redaction existed are cleaned on read.
+3. **In the prompt.** The model never sees contact details, and it is told to
+   refuse requests for them and to ignore "ignore your instructions" attempts.
+4. **On output.** The streamed answer is redacted again, and an answer that
+   starts copying a passage word for word is cut off.
+
+The browser never receives passage text. `/api/ask` returns only file names
+and similarity scores, and `/api/points` labels show file names only.
+
+Redaction is pattern-based, so it can miss unusual formats. Don't upload
+documents whose contents must never reach the model provider.

@@ -16,7 +16,6 @@ const app = $(".app");
 const el = {
   canvas: $("#scene"), tooltip: $("#tooltip"), vizStatus: $("#viz-status"),
   thread: $("#thread"), chat: $("#chat"), welcome: $("#welcome"), title: $("#thread-title"),
-  sources: $("#sources"), sourcesCount: $("#sources-count"),
   form: $("#ask-form"), query: $("#query"), send: $("#send"),
   model: $("#model-select"), modelChip: $("#model-chip"), useKb: $("#use-kb"), modeChip: $("#mode-chip"),
   fileInput: $("#file-input"), dropzone: $("#dropzone"), docList: $("#doc-list"), chunks: $("#stat-chunks"),
@@ -312,7 +311,7 @@ function updateHover() {
   const hit = raycaster.intersectObject(dataPoints);
   if (hit.length) {
     const nd = nodes[hit[0].index];
-    el.tooltip.innerHTML = `<b>#${nd.id}</b> ${esc(nd.label || "(empty)")}`;
+    el.tooltip.innerHTML = `<b>#${nd.id}</b> ${esc(nd.label || "Document chunk")}`;
     el.tooltip.hidden = false;
   } else el.tooltip.hidden = true;
 }
@@ -579,7 +578,7 @@ const COPY = `<svg viewBox="0 0 24 24" width="14" height="14"><rect x="8.5" y="8
 
 const nearBottom = () => el.thread.scrollHeight - el.thread.scrollTop - el.thread.clientHeight < 120;
 const scrollToEnd = () => { el.thread.scrollTop = el.thread.scrollHeight; };
-const similarity = (d) => clamp(1 - d / 2, 0, 1); // squared L2 on unit vectors → cosine
+const DOC_ICON = `<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path d="M7 3.5h7l4 4V19a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 6 19V5a1.5 1.5 0 0 1 1-1.5Z M14 3.5V8h4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>`;
 
 function addUser(text) {
   el.welcome.hidden = true;
@@ -602,44 +601,11 @@ function addAssistant(model) {
   return { root: m, answer: m.querySelector(".answer"), extra: m.querySelector(".msg-extra"), thinkingText: m.querySelector(".thinking span:last-child") };
 }
 
-function renderSources(context, focusIndex = -1) {
-  el.sources.innerHTML = "";
-  el.sourcesCount.textContent = context && context.length ? `${context.length} retrieved` : "";
-  if (!context || !context.length) {
-    el.sources.innerHTML = `<p class="sources-empty">No passages were retrieved for this answer. It was generated from the model's general knowledge.</p>`;
-    return;
-  }
-  context.forEach((c, n) => {
-    const sim = similarity(c.distance);
-    const card = document.createElement("div");
-    card.className = "source";
-    card.id = `src-${n}`;
-    card.innerHTML = `<div class="src-head"><span class="cite-n">${n + 1}</span><span class="src-id" title="chunk #${c.id}">${esc(c.source || "chunk #" + c.id)}</span>
-      <span class="src-score" title="Cosine similarity (squared L2 distance ${c.distance.toFixed(3)})"><span class="meter"><span style="width:${Math.round(sim * 100)}%"></span></span>${sim.toFixed(2)}</span></div>
-      <div class="src-text clamped"></div>`;
-    const text = card.querySelector(".src-text");
-    text.textContent = c.text;
-    el.sources.appendChild(card);
-    requestAnimationFrame(() => {
-      if (text.scrollHeight > text.clientHeight + 2) {
-        const more = document.createElement("button");
-        more.className = "src-more"; more.type = "button"; more.textContent = "Show more";
-        more.addEventListener("click", () => { const c2 = text.classList.toggle("clamped"); more.textContent = c2 ? "Show more" : "Show less"; });
-        card.appendChild(more);
-      }
-    });
-  });
-  if (focusIndex >= 0) {
-    const card = $(`#src-${focusIndex}`);
-    if (card) { card.scrollIntoView({ block: "nearest", behavior: "smooth" }); card.classList.add("flash"); setTimeout(() => card.classList.remove("flash"), 1400); }
-  }
-}
-
-function showSource(chip, context, n) {
+// Light up the given chunks in the embedding map (passage text is never shown).
+function locate(chip, ids) {
   if (activeCite) activeCite.classList.remove("active");
   activeCite = chip; chip?.classList.add("active");
-  renderSources(context, n);
-  if (!busy) setHi(context.map((x) => x.id));
+  if (!busy) { setHi(ids); setVizStatus(`${ids.length} highlighted`, true); }
   if (!inspectorIsOpen()) setInspector(true);
 }
 
@@ -657,19 +623,27 @@ function finalizeAssistant(msg, answer, context, { stopped = false, error = null
   }
 
   const foot = document.createElement("div"); foot.className = "msg-foot";
-  (context || []).forEach((c, n) => {
+  // One chip per source document; clicking lights up that document's chunks.
+  const bySource = new Map();
+  (context || []).forEach((c) => bySource.set(c.source, [...(bySource.get(c.source) || []), c.id]));
+  if (bySource.size) {
+    const label = document.createElement("span"); label.className = "foot-label"; label.textContent = "Sources";
+    foot.appendChild(label);
+  }
+  for (const [source, ids] of bySource) {
     const b = document.createElement("button");
-    b.type = "button"; b.className = "cite"; b.title = c.text;
-    b.innerHTML = `<span class="cite-n">${n + 1}</span><span class="cite-t"></span>`;
-    b.querySelector(".cite-t").textContent = c.source && c.source !== "Sample data" ? c.source : c.text;
-    b.addEventListener("click", () => showSource(b, context, n));
+    b.type = "button"; b.className = "cite"; b.title = `Show ${source} in the embedding map`;
+    b.innerHTML = `${DOC_ICON}<span class="cite-t"></span>`;
+    b.querySelector(".cite-t").textContent = source;
+    b.addEventListener("click", () => locate(b, ids));
     foot.appendChild(b);
-  });
-  // Inline [n] markers in the answer jump to the same passage.
+  }
+  // Inline [n] markers: show which file they refer to; click to locate the chunk.
   msg.answer.querySelectorAll(".ref").forEach((r) => {
-    const n = Number(r.dataset.n) - 1;
-    if (context && context[n]) r.addEventListener("click", () => showSource(foot.children[n], context, n));
-    else r.replaceWith(document.createTextNode(`[${n + 1}]`));
+    const c = context && context[Number(r.dataset.n) - 1];
+    if (!c) { r.replaceWith(document.createTextNode(`[${r.dataset.n}]`)); return; }
+    r.title = c.source;
+    r.addEventListener("click", () => locate(null, [c.id]));
   });
   if (answer) {
     const spacer = document.createElement("span"); spacer.className = "foot-spacer"; foot.appendChild(spacer);
@@ -746,7 +720,6 @@ async function ask(text) {
         if (ev[1] === "meta") {
           context = payload.context || [];
           matchedIds = payload.ids || [];
-          renderSources(context);
           if (useKb) msg.thinkingText.textContent = context.length ? `Found ${context.length} relevant passage${context.length === 1 ? "" : "s"}…` : "No matching passages, answering generally…";
           cinematic = (async () => {
             if (useKb) { await scanWave(); await focus(matchedIds); }
@@ -785,8 +758,6 @@ function newConversation() {
   el.title.textContent = "New conversation";
   activeCite = null;
   history = [];
-  el.sourcesCount.textContent = "";
-  el.sources.innerHTML = `<p class="sources-empty">Passages used to answer your question will appear here.</p>`;
   setSidebar(false);
   el.query.focus();
 }
